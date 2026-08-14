@@ -28,11 +28,15 @@ import io.debezium.connector.oracle.OracleConnectorConfig;
 import io.debezium.connector.oracle.OracleDatabaseSchema;
 import io.debezium.connector.oracle.OracleOffsetContext;
 import io.debezium.connector.oracle.OraclePartition;
-import io.debezium.connector.oracle.logminer.LogMinerOracleOffsetContextLoader;
+import io.debezium.connector.oracle.logminer.buffered.BufferedLogMinerOracleOffsetContextLoader;
 import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.AbstractSnapshotChangeEventSource;
+import io.debezium.pipeline.notification.NotificationService;
+import io.debezium.pipeline.source.SnapshottingTask;
 import io.debezium.pipeline.source.spi.SnapshotProgressListener;
+import io.debezium.schema.SchemaFactory;
+import io.debezium.pipeline.signal.actions.snapshotting.SnapshotConfiguration;
 import io.debezium.pipeline.spi.ChangeRecordEmitter;
 import io.debezium.pipeline.spi.SnapshotResult;
 import io.debezium.relational.RelationalSnapshotChangeEventSource;
@@ -51,6 +55,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.Collections;
 
 import static org.apache.flink.cdc.connectors.oracle.source.reader.fetch.OracleStreamFetchTask.RedoLogSplitReadTask;
 import static org.apache.flink.cdc.connectors.oracle.source.utils.OracleUtils.buildSplitScanQuery;
@@ -81,7 +86,10 @@ public class OracleScanFetchTask extends AbstractScanFetchTask {
                 snapshotSplitReadTask.execute(
                         changeEventSourceContext,
                         sourceFetchContext.getPartition(),
-                        sourceFetchContext.getOffsetContext());
+                        sourceFetchContext.getOffsetContext(),
+                        snapshotSplitReadTask.getSnapshottingTask(
+                                sourceFetchContext.getPartition(),
+                                sourceFetchContext.getOffsetContext()));
         if (!snapshotResult.isCompletedOrSkipped()) {
             taskRunning = false;
             throw new IllegalStateException(
@@ -97,11 +105,15 @@ public class OracleScanFetchTask extends AbstractScanFetchTask {
         final RedoLogSplitReadTask backfillRedoLogReadTask =
                 createBackfillRedoLogReadTask(backfillStreamSplit, sourceFetchContext);
 
-        final LogMinerOracleOffsetContextLoader loader =
-                new LogMinerOracleOffsetContextLoader(
+        final BufferedLogMinerOracleOffsetContextLoader loader =
+                new BufferedLogMinerOracleOffsetContextLoader(
                         ((OracleSourceFetchTaskContext) context).getDbzConnectorConfig());
         final OracleOffsetContext oracleOffsetContext =
                 loader.load(backfillStreamSplit.getStartingOffset().getOffset());
+        // Debezium 3.x initializes the effective offset in init(); the coordinator normally does
+        // this for the connector, so the backfill task has to do it here (otherwise the bounded
+        // read silently produces nothing).
+        backfillRedoLogReadTask.init(oracleOffsetContext);
         backfillRedoLogReadTask.execute(
                 new StoppableChangeEventSourceContext(),
                 sourceFetchContext.getPartition(),
@@ -134,7 +146,7 @@ public class OracleScanFetchTask extends AbstractScanFetchTask {
         // task to read redo log and backfill for current split
         return new RedoLogSplitReadTask(
                 new OracleConnectorConfig(dezConf),
-                context.getConnection(),
+                context.getConnectionFactory(),
                 context.getEventDispatcher(),
                 context.getWaterMarkDispatcher(),
                 context.getErrorHandler(),
@@ -171,7 +183,16 @@ public class OracleScanFetchTask extends AbstractScanFetchTask {
                 OracleConnection jdbcConnection,
                 EventDispatcher<OraclePartition, TableId> eventDispatcher,
                 SnapshotSplit snapshotSplit) {
-            super(connectorConfig, snapshotProgressListener);
+            super(
+                    connectorConfig,
+                    snapshotProgressListener,
+                    // Debezium 3.x requires a NotificationService; Flink CDC does not use
+                    // Debezium notifications, so wire an empty channel list.
+                    new NotificationService<>(
+                            Collections.emptyList(),
+                            connectorConfig,
+                            SchemaFactory.get(),
+                            eventDispatcher::enqueueNotification));
             this.offsetContext = previousOffset;
             this.connectorConfig = connectorConfig;
             this.databaseSchema = databaseSchema;
@@ -183,34 +204,10 @@ public class OracleScanFetchTask extends AbstractScanFetchTask {
         }
 
         @Override
-        public SnapshotResult<OracleOffsetContext> execute(
-                ChangeEventSourceContext context,
-                OraclePartition partition,
-                OracleOffsetContext previousOffset)
-                throws InterruptedException {
-            SnapshottingTask snapshottingTask = getSnapshottingTask(partition, previousOffset);
-            final SnapshotContext<OraclePartition, OracleOffsetContext> ctx;
-            try {
-                ctx = prepare(partition);
-            } catch (Exception e) {
-                LOG.error("Failed to initialize snapshot context.", e);
-                throw new RuntimeException(e);
-            }
-            try {
-                return doExecute(context, previousOffset, ctx, snapshottingTask);
-            } catch (InterruptedException e) {
-                LOG.warn("Snapshot was interrupted before completion");
-                throw e;
-            } catch (Exception t) {
-                throw new DebeziumException(t);
-            }
-        }
-
-        @Override
         protected SnapshotResult<OracleOffsetContext> doExecute(
                 ChangeEventSourceContext context,
                 OracleOffsetContext previousOffset,
-                SnapshotContext snapshotContext,
+                SnapshotContext<OraclePartition, OracleOffsetContext> snapshotContext,
                 SnapshottingTask snapshottingTask)
                 throws Exception {
             final OracleSnapshotContext ctx = (OracleSnapshotContext) snapshotContext;
@@ -220,14 +217,25 @@ public class OracleScanFetchTask extends AbstractScanFetchTask {
         }
 
         @Override
-        protected SnapshottingTask getSnapshottingTask(
+        public SnapshottingTask getSnapshottingTask(
                 OraclePartition partition, OracleOffsetContext previousOffset) {
-            return new SnapshottingTask(false, true);
+            return new SnapshottingTask(
+                    false, true, Collections.emptyList(), Collections.emptyMap(), false);
         }
 
         @Override
-        protected SnapshotContext<OraclePartition, OracleOffsetContext> prepare(
-                OraclePartition partition) throws Exception {
+        public SnapshottingTask getBlockingSnapshottingTask(
+                OraclePartition partition,
+                OracleOffsetContext previousOffset,
+                SnapshotConfiguration snapshotConfiguration) {
+            // Flink CDC never triggers Debezium blocking snapshots (chunked snapshots are handled
+            // by the Flink source framework), so reuse the standard snapshotting task.
+            return getSnapshottingTask(partition, previousOffset);
+        }
+
+        @Override
+        protected OracleSnapshotContext prepare(OraclePartition partition, boolean onDemand)
+                throws Exception {
             return new OracleSnapshotContext(partition);
         }
 
@@ -236,7 +244,7 @@ public class OracleScanFetchTask extends AbstractScanFetchTask {
                         OraclePartition, OracleOffsetContext> {
 
             public OracleSnapshotContext(OraclePartition partition) throws SQLException {
-                super(partition, "");
+                super(partition, "", false);
             }
         }
 
@@ -294,7 +302,7 @@ public class OracleScanFetchTask extends AbstractScanFetchTask {
                 while (rs.next()) {
                     rows++;
                     final Object[] row =
-                            jdbcConnection.rowToArray(table, databaseSchema, rs, columnArray);
+                            jdbcConnection.rowToArray(table, rs, columnArray);
                     if (logTimer.expired()) {
                         long stop = clock.currentTimeInMillis();
                         LOG.info(
@@ -328,7 +336,11 @@ public class OracleScanFetchTask extends AbstractScanFetchTask {
                 Object[] row) {
             snapshotContext.offset.event(tableId, clock.currentTime());
             return new SnapshotChangeRecordEmitter<>(
-                    snapshotContext.partition, snapshotContext.offset, row, clock);
+                    snapshotContext.partition,
+                    snapshotContext.offset,
+                    row,
+                    clock,
+                    connectorConfig);
         }
 
         private Threads.Timer getTableScanLogTimer() {
