@@ -36,9 +36,13 @@ import io.debezium.connector.postgresql.connection.PostgresReplicationConnection
 import io.debezium.connector.postgresql.connection.ReplicationConnection;
 import io.debezium.connector.postgresql.spi.SlotState;
 import io.debezium.pipeline.EventDispatcher;
+import io.debezium.pipeline.notification.NotificationService;
 import io.debezium.pipeline.source.AbstractSnapshotChangeEventSource;
+import io.debezium.pipeline.signal.actions.snapshotting.SnapshotConfiguration;
+import io.debezium.pipeline.source.SnapshottingTask;
 import io.debezium.pipeline.source.spi.SnapshotProgressListener;
 import io.debezium.pipeline.spi.SnapshotResult;
+import io.debezium.schema.SchemaFactory;
 import io.debezium.relational.RelationalSnapshotChangeEventSource;
 import io.debezium.relational.SnapshotChangeRecordEmitter;
 import io.debezium.relational.Table;
@@ -53,6 +57,7 @@ import org.slf4j.LoggerFactory;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
 import java.util.stream.Collectors;
@@ -110,7 +115,11 @@ public class PostgresScanFetchTask extends AbstractScanFetchTask {
                 new StoppableChangeEventSourceContext();
         SnapshotResult<PostgresOffsetContext> snapshotResult =
                 snapshotSplitReadTask.execute(
-                        changeEventSourceContext, ctx.getPartition(), ctx.getOffsetContext());
+                        changeEventSourceContext,
+                        ctx.getPartition(),
+                        ctx.getOffsetContext(),
+                        snapshotSplitReadTask.getSnapshottingTask(
+                                ctx.getPartition(), ctx.getOffsetContext()));
 
         if (!snapshotResult.isCompletedOrSkipped()) {
             taskRunning = false;
@@ -133,7 +142,7 @@ public class PostgresScanFetchTask extends AbstractScanFetchTask {
         final PostgresStreamFetchTask.StreamSplitReadTask backfillReadTask =
                 new PostgresStreamFetchTask.StreamSplitReadTask(
                         ctx.getDbzConnectorConfig(),
-                        ctx.getSnapShotter(),
+                        ctx.getSnapshotterService(),
                         ctx.getConnection(),
                         ctx.getEventDispatcher(),
                         ctx.getWaterMarkDispatcher(),
@@ -230,7 +239,16 @@ public class PostgresScanFetchTask extends AbstractScanFetchTask {
                 PostgresEventDispatcher<TableId> eventDispatcher,
                 SnapshotProgressListener snapshotProgressListener,
                 SnapshotSplit snapshotSplit) {
-            super(connectorConfig, snapshotProgressListener);
+            super(
+                    connectorConfig,
+                    snapshotProgressListener,
+                    // Debezium 3.x requires a NotificationService; Flink CDC does not use
+                    // Debezium notifications, so wire an empty channel list.
+                    new NotificationService<>(
+                            Collections.emptyList(),
+                            connectorConfig,
+                            SchemaFactory.get(),
+                            eventDispatcher::enqueueNotification));
             this.jdbcConnection = jdbcConnection;
             this.connectorConfig = connectorConfig;
             this.snapshotProgressListener = snapshotProgressListener;
@@ -289,7 +307,7 @@ public class PostgresScanFetchTask extends AbstractScanFetchTask {
 
             List<String> columnNames =
                     table.columns().stream()
-                            .map(column -> jdbcConnection.quotedColumnIdString(column.name()))
+                            .map(column -> jdbcConnection.quoteIdentifier(column.name()))
                             .collect(Collectors.toList());
             final String selectSql =
                     PostgresQueryUtils.buildSplitScanQuery(
@@ -341,7 +359,11 @@ public class PostgresScanFetchTask extends AbstractScanFetchTask {
                     snapshotContext.offset.event(table.id(), clock.currentTime());
                     SnapshotChangeRecordEmitter<PostgresPartition> emitter =
                             new SnapshotChangeRecordEmitter<>(
-                                    snapshotContext.partition, snapshotContext.offset, row, clock);
+                                    snapshotContext.partition,
+                                    snapshotContext.offset,
+                                    row,
+                                    clock,
+                                    connectorConfig);
                     eventDispatcher.dispatchSnapshotEvent(
                             snapshotContext.partition, table.id(), emitter, snapshotReceiver);
                 }
@@ -361,13 +383,25 @@ public class PostgresScanFetchTask extends AbstractScanFetchTask {
         }
 
         @Override
-        protected SnapshottingTask getSnapshottingTask(
+        public SnapshottingTask getSnapshottingTask(
                 PostgresPartition partition, PostgresOffsetContext previousOffset) {
-            return new SnapshottingTask(false, true);
+            return new SnapshottingTask(
+                    false, true, Collections.emptyList(), Collections.emptyMap(), false);
         }
 
         @Override
-        protected PostgresSnapshotContext prepare(PostgresPartition partition) throws Exception {
+        public SnapshottingTask getBlockingSnapshottingTask(
+                PostgresPartition partition,
+                PostgresOffsetContext previousOffset,
+                SnapshotConfiguration snapshotConfiguration) {
+            // Flink CDC never triggers Debezium blocking snapshots (chunked snapshots are handled
+            // by the Flink source framework), so reuse the standard snapshotting task.
+            return getSnapshottingTask(partition, previousOffset);
+        }
+
+        @Override
+        protected PostgresSnapshotContext prepare(PostgresPartition partition, boolean onDemand)
+                throws Exception {
             return new PostgresSnapshotContext(partition);
         }
 
@@ -376,7 +410,7 @@ public class PostgresScanFetchTask extends AbstractScanFetchTask {
                         PostgresPartition, PostgresOffsetContext> {
 
             public PostgresSnapshotContext(PostgresPartition partition) throws SQLException {
-                super(partition, "");
+                super(partition, "", false);
             }
         }
     }
