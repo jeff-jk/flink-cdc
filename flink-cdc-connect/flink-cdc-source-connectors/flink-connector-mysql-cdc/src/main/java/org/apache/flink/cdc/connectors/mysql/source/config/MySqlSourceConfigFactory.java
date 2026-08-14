@@ -387,6 +387,11 @@ public class MySqlSourceConfigFactory implements Serializable {
         props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
         props.setProperty("schema.history.internal.refer.ddl", String.valueOf(true));
         props.setProperty("connect.timeout.ms", String.valueOf(connectTimeout.toMillis()));
+        // Debezium 3.x builds the JDBC configuration from configuration.subset("database.", true),
+        // which drops the unprefixed connect.timeout.ms, so the JDBC url's ${connectTimeout} would
+        // fall back to the 30s default. Provide the prefixed key as well.
+        props.setProperty(
+                "database.connect.timeout.ms", String.valueOf(connectTimeout.toMillis()));
         // the underlying debezium reader should always capture the schema changes and forward them.
         // Note: the includeSchemaChanges parameter is used to control emitting the schema record,
         // only DataStream API program need to emit the schema record, the Table API need not
