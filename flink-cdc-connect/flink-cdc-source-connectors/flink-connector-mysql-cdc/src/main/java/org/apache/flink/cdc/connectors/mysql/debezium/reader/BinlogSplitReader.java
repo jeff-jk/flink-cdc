@@ -134,8 +134,11 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
                         statefulTaskContext.getErrorHandler(),
                         StatefulTaskContext.getClock(),
                         statefulTaskContext.getTaskContext(),
+                        statefulTaskContext.getDatabaseSchema(),
                         (MySqlStreamingChangeEventSourceMetrics)
                                 statefulTaskContext.getStreamingChangeEventSourceMetrics(),
+                        statefulTaskContext.getSnapshotterService(),
+                        statefulTaskContext.getBinaryLogClient(),
                         currentBinlogSplit,
                         createEventFilter());
 

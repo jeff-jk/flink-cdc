@@ -22,20 +22,36 @@ import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlTaskContext;
 
-/** A subclass implementation of {@link MySqlTaskContext} which reuses one BinaryLogClient. */
+/**
+ * A subclass implementation of {@link MySqlTaskContext} which reuses one BinaryLogClient.
+ *
+ * <p>Debezium 3.x removed both the schema and the {@code BinaryLogClient} from {@code
+ * MySqlTaskContext} (the client is now handed to the streaming source and the metrics explicitly),
+ * so this class keeps them as Flink-owned fields.
+ */
 public class MySqlTaskContextImpl extends MySqlTaskContext {
 
+    private MySqlDatabaseSchema schema;
     private final BinaryLogClient reusedBinaryLogClient;
 
     public MySqlTaskContextImpl(
-            MySqlConnectorConfig config,
-            MySqlDatabaseSchema schema,
-            BinaryLogClient reusedBinaryLogClient) {
-        super(config, schema);
+            MySqlConnectorConfig config, BinaryLogClient reusedBinaryLogClient) {
+        super(config.getConfig(), config);
         this.reusedBinaryLogClient = reusedBinaryLogClient;
     }
 
-    @Override
+    /**
+     * The schema is created <em>after</em> the task context in Debezium 3.x (the schema now takes
+     * the task context as a constructor argument), so it is injected here afterwards.
+     */
+    public void setSchema(MySqlDatabaseSchema schema) {
+        this.schema = schema;
+    }
+
+    public MySqlDatabaseSchema getSchema() {
+        return schema;
+    }
+
     public BinaryLogClient getBinaryLogClient() {
         return reusedBinaryLogClient;
     }

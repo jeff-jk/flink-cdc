@@ -24,20 +24,21 @@ import org.apache.flink.cdc.connectors.mysql.debezium.dispatcher.SignalEventDisp
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
+import org.apache.flink.util.FlinkRuntimeException;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
+import io.debezium.bean.StandardBeanNames;
 import io.debezium.connector.AbstractSourceInfo;
 import io.debezium.connector.base.ChangeEventQueue;
-import io.debezium.connector.mysql.GtidSet;
-import io.debezium.connector.mysql.GtidUtils;
+import io.debezium.connector.mysql.gtid.MySqlGtidSet;
+import io.debezium.connector.mysql.gtid.GtidUtils;
 import io.debezium.connector.mysql.MySqlChangeEventSourceMetricsFactory;
-import io.debezium.connector.mysql.MySqlConnection;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlOffsetContext;
 import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSourceMetrics;
-import io.debezium.connector.mysql.MySqlTopicSelector;
 import io.debezium.data.Envelope;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
@@ -48,11 +49,12 @@ import io.debezium.pipeline.source.spi.EventMetadataProvider;
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.spi.Offsets;
 import io.debezium.relational.TableId;
-import io.debezium.schema.DataCollectionId;
-import io.debezium.schema.TopicSelector;
+import io.debezium.snapshot.SnapshotterService;
+import io.debezium.spi.schema.DataCollectionId;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Clock;
 import io.debezium.util.Collect;
-import io.debezium.util.SchemaNameAdjuster;
+import io.debezium.schema.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Struct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -62,6 +64,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
+import static io.debezium.relational.RelationalDatabaseConnectorConfig.DATABASE_NAME;
 import static org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset.BINLOG_FILENAME_OFFSET_KEY;
 import static org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffsetUtils.initializeEffectiveOffset;
 
@@ -88,7 +91,7 @@ public class StatefulTaskContext implements AutoCloseable {
     private MySqlTaskContextImpl taskContext;
     private MySqlOffsetContext offsetContext;
     private MySqlPartition mySqlPartition;
-    private TopicSelector<TableId> topicSelector;
+    private TopicNamingStrategy<TableId> topicNamingStrategy;
     private SnapshotChangeEventSourceMetrics<MySqlPartition> snapshotChangeEventSourceMetrics;
     private StreamingChangeEventSourceMetrics<MySqlPartition> streamingChangeEventSourceMetrics;
     private EventDispatcherImpl<TableId> dispatcher;
@@ -96,6 +99,7 @@ public class StatefulTaskContext implements AutoCloseable {
     private SignalEventDispatcher signalEventDispatcher;
     private ChangeEventQueue<DataChangeEvent> queue;
     private ErrorHandler errorHandler;
+    private SnapshotterService snapshotterService;
 
     public StatefulTaskContext(
             MySqlSourceConfig sourceConfig,
@@ -112,7 +116,11 @@ public class StatefulTaskContext implements AutoCloseable {
     public void configure(MySqlSplit mySqlSplit) {
         // initial stateful objects
         final boolean tableIdCaseInsensitive = connection.isTableIdCaseSensitive();
-        this.topicSelector = MySqlTopicSelector.defaultSelector(connectorConfig);
+        // Debezium 3.x resolves the Snapshotter / CustomConverterRegistry / DebeziumHeaderProducer
+        // through the connector's service registry, which BaseSourceTask normally populates.
+        DebeziumUtils.registerServiceProviders(connectorConfig);
+        this.topicNamingStrategy =
+                connectorConfig.getTopicNamingStrategy(MySqlConnectorConfig.TOPIC_NAMING_STRATEGY);
         EmbeddedFlinkDatabaseHistory.registerHistory(
                 sourceConfig
                         .getDbzConfiguration()
@@ -120,17 +128,27 @@ public class StatefulTaskContext implements AutoCloseable {
                 mySqlSplit.getTableSchemas().values());
 
         Optional.ofNullable(databaseSchema).ifPresent(MySqlDatabaseSchema::close);
+        // The task context has to exist before the schema in Debezium 3.x.
+        this.taskContext = new MySqlTaskContextImpl(connectorConfig, binaryLogClient);
+        // The DebeziumHeaderProducer service resolves the task context through the bean registry.
+        connectorConfig
+                .getBeanRegistry()
+                .add(StandardBeanNames.CDC_SOURCE_TASK_CONTEXT, taskContext);
+        this.snapshotterService =
+                connectorConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
         this.databaseSchema =
-                DebeziumUtils.createMySqlDatabaseSchema(connectorConfig, tableIdCaseInsensitive);
+                DebeziumUtils.createMySqlDatabaseSchema(
+                        connectorConfig, tableIdCaseInsensitive, taskContext);
+        this.taskContext.setSchema(databaseSchema);
 
-        this.mySqlPartition = new MySqlPartition(connectorConfig.getLogicalName());
+        this.mySqlPartition =
+                new MySqlPartition(
+                        connectorConfig.getLogicalName(),
+                        sourceConfig.getDbzConfiguration().getString(DATABASE_NAME.name()));
 
         this.offsetContext =
                 loadStartingOffsetState(new MySqlOffsetContext.Loader(connectorConfig), mySqlSplit);
         validateAndLoadDatabaseHistory(offsetContext, databaseSchema);
-
-        this.taskContext =
-                new MySqlTaskContextImpl(connectorConfig, databaseSchema, binaryLogClient);
 
         final int queueSize =
                 mySqlSplit.isSnapshotSplit()
@@ -152,7 +170,7 @@ public class StatefulTaskContext implements AutoCloseable {
         this.dispatcher =
                 new EventDispatcherImpl<>(
                         connectorConfig,
-                        topicSelector,
+                        topicNamingStrategy,
                         databaseSchema,
                         queue,
                         connectorConfig.getTableFilters().dataCollectionFilter(),
@@ -164,18 +182,24 @@ public class StatefulTaskContext implements AutoCloseable {
 
         this.signalEventDispatcher =
                 new SignalEventDispatcher(
-                        offsetContext.getOffset(), topicSelector.getPrimaryTopic(), queue);
+                        offsetContext.getOffset(),
+                        topicNamingStrategy.schemaChangeTopic(),
+                        queue);
 
         final MySqlChangeEventSourceMetricsFactory changeEventSourceMetricsFactory =
                 new MySqlChangeEventSourceMetricsFactory(
                         new MySqlStreamingChangeEventSourceMetrics(
-                                taskContext, queue, metadataProvider));
+                                taskContext,
+                                queue,
+                                metadataProvider,
+                                databaseSchema::tableIds,
+                                binaryLogClient));
         this.snapshotChangeEventSourceMetrics =
                 changeEventSourceMetricsFactory.getSnapshotMetrics(
                         taskContext, queue, metadataProvider);
         this.streamingChangeEventSourceMetrics =
                 changeEventSourceMetricsFactory.getStreamingMetrics(
-                        taskContext, queue, metadataProvider);
+                        taskContext, queue, metadataProvider, databaseSchema::tableIds);
         this.errorHandler =
                 new MySqlErrorHandler(connectorConfig, queue, taskContext, sourceConfig);
     }
@@ -183,7 +207,13 @@ public class StatefulTaskContext implements AutoCloseable {
     private void validateAndLoadDatabaseHistory(
             MySqlOffsetContext offset, MySqlDatabaseSchema schema) {
         schema.initializeStorage();
-        schema.recover(Offsets.of(mySqlPartition, offset));
+        try {
+            // Debezium 3.x declares InterruptedException on schema recovery.
+            schema.recover(Offsets.of(mySqlPartition, offset));
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new FlinkRuntimeException("Interrupted while recovering database history", e);
+        }
     }
 
     /** Loads the connector's persistent offset (if present) via the given loader. */
@@ -227,16 +257,14 @@ public class StatefulTaskContext implements AutoCloseable {
             return true; // start at beginning ...
         }
 
-        String availableGtidStr = connection.knownGtidSet();
+        MySqlGtidSet availableGtidSet = connection.knownGtidSet();
+        String availableGtidStr = availableGtidSet == null ? null : availableGtidSet.toString();
         if (availableGtidStr == null || availableGtidStr.trim().isEmpty()) {
             // Last offsets had GTIDs but the server does not use them ...
             LOG.warn(
                     "Connector used GTIDs previously, but MySQL does not know of any GTIDs or they are not enabled");
             return false;
         }
-
-        // Get the GTID set that is available in the server ...
-        GtidSet availableGtidSet = new GtidSet(availableGtidStr);
 
         // GTIDs are enabled
         LOG.info("Merging server GTID set {} with restored GTID set {}", availableGtidSet, gtidStr);
@@ -246,7 +274,7 @@ public class StatefulTaskContext implements AutoCloseable {
         // the GTID. This is done to address the issue of being unable to recover from a checkpoint
         // in certain startup
         // modes.
-        GtidSet gtidSet = GtidUtils.fixRestoredGtidSet(availableGtidSet, new GtidSet(gtidStr));
+        MySqlGtidSet gtidSet = GtidUtils.fixRestoredGtidSet(availableGtidSet, new MySqlGtidSet(gtidStr));
         LOG.info("Merged GTID set is {}", gtidSet);
 
         if (gtidSet.isContainedWithin(availableGtidSet)) {
@@ -255,11 +283,11 @@ public class StatefulTaskContext implements AutoCloseable {
                     availableGtidSet,
                     gtidSet);
             // The replication is concept of mysql master-slave replication protocol ...
-            final GtidSet gtidSetToReplicate =
+            final MySqlGtidSet gtidSetToReplicate =
                     connection.subtractGtidSet(availableGtidSet, gtidSet);
-            final GtidSet purgedGtidSet = connection.purgedGtidSet();
+            final MySqlGtidSet purgedGtidSet = connection.purgedGtidSet();
             LOG.info("Server has already purged {} GTIDs", purgedGtidSet);
-            final GtidSet nonPurgedGtidSetToReplicate =
+            final MySqlGtidSet nonPurgedGtidSetToReplicate =
                     connection.subtractGtidSet(gtidSetToReplicate, purgedGtidSet);
             LOG.info(
                     "GTID set {} known by the server but not processed yet, for replication are available only GTID set {}",
@@ -428,8 +456,12 @@ public class StatefulTaskContext implements AutoCloseable {
         return mySqlPartition;
     }
 
-    public TopicSelector<TableId> getTopicSelector() {
-        return topicSelector;
+    public TopicNamingStrategy<TableId> getTopicNamingStrategy() {
+        return topicNamingStrategy;
+    }
+
+    public SnapshotterService getSnapshotterService() {
+        return snapshotterService;
     }
 
     public SnapshotChangeEventSourceMetrics<MySqlPartition> getSnapshotChangeEventSourceMetrics() {

@@ -21,7 +21,7 @@ import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfig;
 import org.apache.flink.cdc.connectors.mysql.source.config.MySqlSourceConfigFactory;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
 
-import io.debezium.connector.mysql.MySqlConnection;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import org.assertj.core.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -38,8 +38,11 @@ class DebeziumUtilsTest {
         jdbcProps.setProperty("onlyTest", "test");
         MySqlSourceConfig configWithoutUseSSL = getConfig(jdbcProps);
         MySqlConnection connection0 = DebeziumUtils.createMySqlConnection(configWithoutUseSSL);
+        // NOTE: Debezium 3.x drives TLS through the 'sslMode' JDBC property (Connector/J 9.x
+        // removed 'useSSL'), so 'useSSL' is no longer synthesized into the url when the user
+        // does not set it explicitly.
         assertJdbcUrl(
-                "jdbc:mysql://localhost:3306/?useSSL=false&connectTimeout=20000&useInformationSchema=true"
+                "jdbc:mysql://localhost:3306/?connectTimeout=20000&useInformationSchema=true"
                         + "&nullCatalogMeansCurrent=false&characterSetResults=UTF-8&onlyTest=test"
                         + "&zeroDateTimeBehavior=CONVERT_TO_NULL&characterEncoding=UTF-8&useUnicode=true",
                 connection0.connectionString());
