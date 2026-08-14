@@ -106,6 +106,25 @@ public class MySqlBinlogSplitReadTask extends MySqlStreamingChangeEventSource {
         super.execute(context, partition, offsetContext);
     }
 
+    /**
+     * Debezium 3.x calls {@code client.setGtidSet("")} when the restored offset carries no GTID set.
+     * With {@code mysql-binlog-connector-java 0.41.0} that flips {@code BinaryLogClient.gtidEnabled}
+     * on <em>permanently</em> while leaving the GTID set {@code null}, and the very next
+     * {@code DumpBinaryLogGtidCommand} NPEs. Flink starts binlog splits from an explicit
+     * file/position whenever the split has no GTID set (startup from timestamp, from a binlog
+     * file/position, or from the earliest offset), which is exactly what Debezium 1.9 did here.
+     */
+    @Override
+    protected boolean shouldRecoverUsingGtid() {
+        if (!super.shouldRecoverUsingGtid()) {
+            return false;
+        }
+        MySqlOffsetContext offsetContext = getOffsetContext();
+        return offsetContext != null
+                && offsetContext.gtidSet() != null
+                && !offsetContext.gtidSet().trim().isEmpty();
+    }
+
     @Override
     protected void handleEvent(
             MySqlPartition partition,

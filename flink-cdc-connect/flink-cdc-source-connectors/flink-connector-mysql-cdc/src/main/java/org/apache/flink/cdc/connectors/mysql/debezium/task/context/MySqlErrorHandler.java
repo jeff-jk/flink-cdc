@@ -99,13 +99,34 @@ public class MySqlErrorHandler extends ErrorHandler {
         }
     }
 
+    /**
+     * Debezium changed both the type and the wording of the "row does not match the known schema"
+     * error between 1.9 and 3.x:
+     *
+     * <ul>
+     *   <li>1.9: {@code ConnectException("... internal schema representation is probably out of sync
+     *       with real database schema")}
+     *   <li>3.6: {@code DebeziumException("Error processing row in <table>, internal schema size N,
+     *       but row size M , restart connector with schema recovery mode.")} — thrown from {@code
+     *       BinlogStreamingChangeEventSource#validateChangeEventWithTable}
+     * </ul>
+     *
+     * Both wordings are recognized so that Flink keeps surfacing its own {@link
+     * SchemaOutOfSyncException} with an actionable message.
+     */
     private boolean isSchemaOutOfSyncException(Throwable t) {
         Throwable rootCause = ExceptionUtils.getRootCause(t);
-        return rootCause instanceof ConnectException
-                && rootCause
-                        .getMessage()
-                        .endsWith(
-                                "internal schema representation is probably out of sync with real database schema")
-                && sourceConfig.getStartupOptions().isStreamOnly();
+        if (rootCause == null || rootCause.getMessage() == null) {
+            return false;
+        }
+        final String message = rootCause.getMessage();
+        final boolean legacyForm =
+                rootCause instanceof ConnectException
+                        && message.endsWith(
+                                "internal schema representation is probably out of sync with real database schema");
+        final boolean debezium3Form =
+                message.contains("internal schema size")
+                        && message.endsWith("restart connector with schema recovery mode.");
+        return (legacyForm || debezium3Form) && sourceConfig.getStartupOptions().isStreamOnly();
     }
 }
