@@ -77,7 +77,7 @@ limitations under the License.
         <flink.2.x.shaded.guava.version>33.4.0-jre-20.0</flink.2.x.shaded.guava.version>
         <shaded.guava.version>${flink.1.x.shaded.guava.version}</shaded.guava.version>
         <flink.shaded.version>17.0</flink.shaded.version>
-        <debezium.version>1.9.8.Final</debezium.version>
+        <debezium.version>3.6.1.Final</debezium.version>
         <tikv.version>3.2.0</tikv.version>
         <geometry.version>2.2.0</geometry.version>
         <testcontainers.version>1.21.4</testcontainers.version>
@@ -106,9 +106,9 @@ limitations under the License.
         <iceberg.flink.major.version>1.20</iceberg.flink.major.version>
         <hive.version>2.3.9</hive.version>
         <hadoop.version>3.3.4</hadoop.version>
-        <java.version>11</java.version>
-        <source.java.version>11</source.java.version>
-        <target.java.version>11</target.java.version>
+        <java.version>17</java.version>
+        <source.java.version>17</source.java.version>
+        <target.java.version>17</target.java.version>
         <!-- Overwrite default values from parent pom.
              IntelliJ IDEA is (sometimes?) using those values to choose target language level
              and thus is changing back to java 1.6 on each maven re-import -->
