@@ -88,7 +88,9 @@ limitations under the License.
         <spotless.version>2.43.0</spotless.version>
         <commons-lang3.version>3.12.0</commons-lang3.version>
         <json-path.version>2.7.0</json-path.version>
-        <jackson.version>2.13.2</jackson.version>
+        <!-- Debezium 3.6 / Kafka Connect 4.3 requires Jackson >= 2.19
+             (JsonConverter uses JsonNode.properties()) -->
+        <jackson.version>2.19.2</jackson.version>
         <junit.version>5.13.1</junit.version>
         <assertj.version>3.24.2</assertj.version>
         <markBundledAsOptional>true</markBundledAsOptional>

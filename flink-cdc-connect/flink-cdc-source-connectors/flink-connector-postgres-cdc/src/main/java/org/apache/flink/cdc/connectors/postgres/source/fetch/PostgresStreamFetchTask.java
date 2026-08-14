@@ -222,6 +222,10 @@ public class PostgresStreamFetchTask implements FetchTask<SourceSplitBase> {
             this.partition = partition;
             this.offsetContext = offsetContext;
 
+            // Debezium 3.x: the streaming source must be initialized with the offset context
+            // before execute(); the coordinator does this in vanilla Debezium.
+            super.init(offsetContext);
+
             LOG.info("Execute StreamSplitReadTask for split: {}", streamSplit);
 
             offsetContext.setStreamingStoppingLsn(

@@ -369,11 +369,20 @@ public class DebeziumSourceFunction<T> extends RichSourceFunction<T>
 
     @Override
     public void run(SourceContext<T> sourceContext) throws Exception {
-        properties.putIfAbsent("name", "engine");
+        if (engineInstanceName == null) {
+            // not restore from recovery
+            engineInstanceName = UUID.randomUUID().toString();
+        }
+        // Debezium 3.x (AsyncEmbeddedEngine) copies only declared engine fields into the
+        // WorkerConfig passed to OffsetBackingStore#configure, so custom properties such as
+        // OFFSET_STATE_VALUE no longer reach the store. Use the engine name (which IS a declared
+        // field) as a per-instance key into a static registry instead.
+        properties.setProperty("name", engineInstanceName);
         properties.setProperty("offset.storage", FlinkOffsetBackingStore.class.getCanonicalName());
         if (restoredOffsetState != null) {
             // restored from state
-            properties.setProperty(FlinkOffsetBackingStore.OFFSET_STATE_VALUE, restoredOffsetState);
+            FlinkOffsetBackingStore.registerRestoredOffsetState(
+                    engineInstanceName, restoredOffsetState);
         }
         // DO NOT include schema change, e.g. DDL
         properties.putIfAbsent("include.schema.changes", "false");
@@ -381,10 +390,6 @@ public class DebeziumSourceFunction<T> extends RichSourceFunction<T>
         properties.putIfAbsent("offset.flush.interval.ms", String.valueOf(Long.MAX_VALUE));
         // disable tombstones
         properties.setProperty("tombstones.on.delete", "false");
-        if (engineInstanceName == null) {
-            // not restore from recovery
-            engineInstanceName = UUID.randomUUID().toString();
-        }
         // history instance name to initialize FlinkDatabaseHistory
         properties.setProperty(
                 FlinkDatabaseHistory.DATABASE_HISTORY_INSTANCE_NAME, engineInstanceName);

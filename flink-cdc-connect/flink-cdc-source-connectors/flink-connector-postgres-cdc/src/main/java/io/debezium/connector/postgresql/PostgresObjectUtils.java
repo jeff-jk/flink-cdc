@@ -20,6 +20,7 @@ package io.debezium.connector.postgresql;
 import org.apache.flink.cdc.connectors.postgres.source.schema.RelationAwarePostgresSchema;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.bean.StandardBeanNames;
 import io.debezium.connector.base.QueueProviderServiceProvider;
 import io.debezium.connector.common.DebeziumHeaderProducerProvider;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
@@ -97,7 +98,11 @@ public class PostgresObjectUtils {
     }
 
     public static PostgresTaskContext newTaskContext(PostgresConnectorConfig connectorConfig) {
-        return new PostgresTaskContext(connectorConfig.getConfig(), connectorConfig);
+        PostgresTaskContext taskContext =
+                new PostgresTaskContext(connectorConfig.getConfig(), connectorConfig);
+        // The DebeziumHeaderProducer service resolves the task context through the bean registry.
+        connectorConfig.getBeanRegistry().add(StandardBeanNames.CDC_SOURCE_TASK_CONTEXT, taskContext);
+        return taskContext;
     }
 
     /**
@@ -107,6 +112,11 @@ public class PostgresObjectUtils {
      * through this registry.
      */
     public static void registerServiceProviders(PostgresConnectorConfig config) {
+        // The SnapshotterServiceProvider (and custom snapshotters) resolve the connector config
+        // through the bean registry; BaseSourceTask registers these beans in the Kafka Connect
+        // runtime, so mirror the minimum set here.
+        config.getBeanRegistry().add(StandardBeanNames.CONFIGURATION, config.getConfig());
+        config.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, config);
         ServiceRegistry registry = config.getServiceRegistry();
         registry.registerServiceProvider(new PostProcessorRegistryServiceProvider());
         registry.registerServiceProvider(new SnapshotLockProvider());

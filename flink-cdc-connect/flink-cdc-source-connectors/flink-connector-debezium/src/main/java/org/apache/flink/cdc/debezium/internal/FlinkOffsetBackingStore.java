@@ -24,6 +24,7 @@ import io.debezium.engine.DebeziumEngine;
 import org.apache.kafka.common.utils.ThreadUtils;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.json.JsonConverter;
+import org.apache.kafka.connect.json.JsonConverterConfig;
 import org.apache.kafka.connect.runtime.WorkerConfig;
 import org.apache.kafka.connect.storage.Converter;
 import org.apache.kafka.connect.storage.OffsetBackingStore;
@@ -40,6 +41,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -64,6 +66,19 @@ public class FlinkOffsetBackingStore implements OffsetBackingStore {
     public static final String OFFSET_STATE_VALUE = "offset.storage.flink.state.value";
     public static final int FLUSH_TIMEOUT_SECONDS = 10;
 
+    /**
+     * Debezium 3.x (AsyncEmbeddedEngine) filters unknown properties out of the WorkerConfig it
+     * hands to {@link #configure(WorkerConfig)}, so the restored offset state can no longer be
+     * passed as a config property. It is registered here, keyed by the engine name (a declared
+     * engine field that does survive the filtering).
+     */
+    private static final Map<String, String> RESTORED_OFFSET_STATES = new ConcurrentHashMap<>();
+
+    /** Registers the serialized offset state to restore for the given engine name. */
+    public static void registerRestoredOffsetState(String engineName, String stateJson) {
+        RESTORED_OFFSET_STATES.put(engineName, stateJson);
+    }
+
     protected Map<ByteBuffer, ByteBuffer> data = new HashMap<>();
     protected ExecutorService executor;
 
@@ -74,12 +89,17 @@ public class FlinkOffsetBackingStore implements OffsetBackingStore {
         start();
 
         Map<String, ?> conf = config.originals();
-        if (!conf.containsKey(OFFSET_STATE_VALUE)) {
-            // a normal startup from clean state, not need to initialize the offset
+        String engineName = (String) conf.get(EmbeddedEngineConfig.ENGINE_NAME.name());
+        String stateJson = RESTORED_OFFSET_STATES.remove(engineName);
+        if (stateJson == null && conf.containsKey(OFFSET_STATE_VALUE)) {
+            // legacy path: the state was passed as a config property
+            stateJson = (String) conf.get(OFFSET_STATE_VALUE);
+        }
+        if (stateJson == null) {
+            // a normal startup from clean state, no need to initialize the offset
             return;
         }
 
-        String stateJson = (String) conf.get(OFFSET_STATE_VALUE);
         DebeziumOffsetSerializer serializer = new DebeziumOffsetSerializer();
         DebeziumOffset debeziumOffset;
         try {
@@ -89,13 +109,15 @@ public class FlinkOffsetBackingStore implements OffsetBackingStore {
             throw new RuntimeException(e);
         }
 
-        String engineName = (String) conf.get(EmbeddedEngineConfig.ENGINE_NAME.name());
+        // Must match AsyncEmbeddedEngine's offset converters exactly (schemas disabled for both
+        // key and value), otherwise the serialized partition keys written here will not match the
+        // keys the engine's OffsetStorageReader looks up.
         Converter keyConverter = new JsonConverter();
         Converter valueConverter = new JsonConverter();
-        keyConverter.configure(config.originals(), true);
-        Map<String, Object> valueConfigs = new HashMap<>(conf);
-        valueConfigs.put("schemas.enable", false);
-        valueConverter.configure(valueConfigs, true);
+        Map<String, Object> converterConfig =
+                Collections.singletonMap(JsonConverterConfig.SCHEMAS_ENABLE_CONFIG, "false");
+        keyConverter.configure(converterConfig, true);
+        valueConverter.configure(converterConfig, false);
         OffsetStorageWriter offsetWriter =
                 new OffsetStorageWriter(
                         this,
