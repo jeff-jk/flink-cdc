@@ -57,6 +57,8 @@ import org.apache.flink.util.Preconditions;
 
 import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.connector.mysql.MySqlPartition;
+
+import static io.debezium.relational.RelationalDatabaseConnectorConfig.DATABASE_NAME;
 import io.debezium.document.Array;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.TableId;
@@ -135,7 +137,10 @@ class MySqlSourceReaderTest extends MySqlSourceTestBase {
             Map<TableId, TableChanges.TableChange> tableSchemas =
                     TableDiscoveryUtils.discoverSchemaForCapturedTables(
                             new MySqlPartition(
-                                    sourceConfig.getMySqlConnectorConfig().getLogicalName()),
+                                    sourceConfig.getMySqlConnectorConfig().getLogicalName(),
+                                    sourceConfig
+                                            .getDbzConfiguration()
+                                            .getString(DATABASE_NAME.name())),
                             sourceConfig,
                             jdbc);
             TableId tableId0 = new TableId(customerDatabase.getDatabaseName(), null, "customers");
@@ -230,7 +235,10 @@ class MySqlSourceReaderTest extends MySqlSourceTestBase {
             Map<TableId, TableChanges.TableChange> tableSchemas =
                     TableDiscoveryUtils.discoverSchemaForCapturedTables(
                             new MySqlPartition(
-                                    sourceConfig.getMySqlConnectorConfig().getLogicalName()),
+                                    sourceConfig.getMySqlConnectorConfig().getLogicalName(),
+                                    sourceConfig
+                                            .getDbzConfiguration()
+                                            .getString(DATABASE_NAME.name())),
                             sourceConfig,
                             jdbc);
             TableId tableId = new TableId(customerDatabase.getDatabaseName(), null, "customers");
@@ -330,7 +338,10 @@ class MySqlSourceReaderTest extends MySqlSourceTestBase {
             Map<TableId, TableChanges.TableChange> tableSchemas =
                     TableDiscoveryUtils.discoverSchemaForCapturedTables(
                             new MySqlPartition(
-                                    sourceConfig.getMySqlConnectorConfig().getLogicalName()),
+                                    sourceConfig.getMySqlConnectorConfig().getLogicalName(),
+                                    sourceConfig
+                                            .getDbzConfiguration()
+                                            .getString(DATABASE_NAME.name())),
                             sourceConfig,
                             jdbc);
             binlogSplit =
