@@ -74,6 +74,7 @@ import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.service.spi.ServiceRegistry;
 import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Collect;
+import io.debezium.util.Strings;
 import oracle.sql.ROWID;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.header.ConnectHeaders;
@@ -149,8 +150,13 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
                 loadStartingOffsetState(
                         new BufferedLogMinerOracleOffsetContextLoader(connectorConfig),
                         sourceSplitBase);
+        // Mirrors OraclePartition.Provider#getPartitions in Debezium 3.6.
         this.partition =
-                new OraclePartition(connectorConfig.getLogicalName(), connectorConfig.getCatalogName());
+                new OraclePartition(
+                        connectorConfig.getLogicalName(),
+                        Strings.isNullOrBlank(connectorConfig.getPdbName())
+                                ? connectorConfig.getDatabaseName()
+                                : connectorConfig.getPdbName());
         validateAndLoadDatabaseHistory(offsetContext, databaseSchema);
         final int queueSize =
                 sourceSplitBase.isSnapshotSplit()
