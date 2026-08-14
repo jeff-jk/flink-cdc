@@ -62,6 +62,11 @@ public class SqlServerSourceConfigFactory extends JdbcSourceConfigFactory {
         props.setProperty(
                 "schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
         props.setProperty("database.dbname", checkNotNull(databaseList.get(0)));
+        // Debezium 3.x: SqlServerConnectorConfig no longer reads "database.dbname"; the list of
+        // captured databases is configured through "database.names" (which is also validated as
+        // mandatory). Flink CDC drives a single database per source, matching the 1.9.x
+        // single-partition behaviour.
+        props.setProperty("database.names", checkNotNull(databaseList.get(0)));
 
         if (tableList != null) {
             props.setProperty("table.include.list", String.join(",", tableList));

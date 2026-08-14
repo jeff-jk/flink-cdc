@@ -133,6 +133,9 @@ public class SqlServerSource {
             props.setProperty(
                     "schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
             props.setProperty("database.dbname", checkNotNull(database));
+            // Debezium 3.x: SqlServerConnectorConfig no longer reads "database.dbname"; the list
+            // of captured databases is configured through "database.names".
+            props.setProperty("database.names", checkNotNull(database));
 
             if (tableList != null) {
                 props.setProperty("table.include.list", String.join(",", tableList));
