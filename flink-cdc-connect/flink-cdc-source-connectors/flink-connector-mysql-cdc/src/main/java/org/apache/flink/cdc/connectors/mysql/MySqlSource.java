@@ -187,6 +187,16 @@ public class MySqlSource {
 
             if (serverId != null) {
                 props.setProperty("database.server.id", String.valueOf(serverId));
+            } else {
+                // Debezium 3.x removed the random default of 'database.server.id'.
+                int lowestServerId = 5400;
+                int highestServerId = 6400;
+                props.setProperty(
+                        "database.server.id",
+                        String.valueOf(
+                                lowestServerId
+                                        + new java.util.Random()
+                                                .nextInt(highestServerId - lowestServerId)));
             }
             if (databaseList != null) {
                 props.setProperty("database.include.list", String.join(",", databaseList));

@@ -353,6 +353,16 @@ public class MySqlSourceConfigFactory implements Serializable {
         return createConfig(subtaskId, "mysql_binlog_source");
     }
 
+    /**
+     * Mirrors Debezium 1.9's {@code MySqlConnectorConfig#randomServerId}, which Debezium 3.x removed
+     * along with the default value of {@code database.server.id}.
+     */
+    private static int randomServerId() {
+        int lowestServerId = 5400;
+        int highestServerId = 6400;
+        return lowestServerId + new java.util.Random().nextInt(highestServerId - lowestServerId);
+    }
+
     /** Creates a new {@link MySqlSourceConfig} for the given subtask {@code subtaskId}. */
     public MySqlSourceConfig createConfig(int subtaskId, String serverName) {
         checkSupportCheckpointsAfterTasksFinished(closeIdleReaders);
@@ -398,6 +408,11 @@ public class MySqlSourceConfigFactory implements Serializable {
         if (serverIdRange != null) {
             int serverId = serverIdRange.getServerId(subtaskId);
             props.setProperty("database.server.id", String.valueOf(serverId));
+        } else {
+            // Debezium 3.x dropped the random default of 'database.server.id' (1.9's
+            // MySqlConnectorConfig.SERVER_ID had .withDefault(MySqlConnectorConfig::randomServerId))
+            // and BinlogConnectorConfig#getServerId now throws on a missing value.
+            props.setProperty("database.server.id", String.valueOf(randomServerId()));
         }
         if (databaseList != null) {
             props.setProperty("database.include.list", String.join(",", databaseList));
