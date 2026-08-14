@@ -28,25 +28,36 @@ import org.apache.flink.cdc.connectors.base.source.reader.external.JdbcSourceFet
 import org.apache.flink.cdc.connectors.base.utils.SourceRecordUtils;
 import org.apache.flink.cdc.connectors.base.utils.SplitKeyUtils;
 import org.apache.flink.cdc.connectors.oracle.connection.OracleSourceConnection;
+import org.apache.flink.cdc.connectors.oracle.connection.OracleSourceConnectionFactory;
 import org.apache.flink.cdc.connectors.oracle.source.config.OracleSourceConfig;
 import org.apache.flink.cdc.connectors.oracle.source.handler.OracleSchemaChangeEventHandler;
 import org.apache.flink.cdc.connectors.oracle.source.meta.offset.RedoLogOffset;
+import org.apache.flink.cdc.connectors.oracle.source.utils.OracleConnectionUtils;
 import org.apache.flink.cdc.connectors.oracle.source.utils.OracleUtils;
 import org.apache.flink.cdc.connectors.oracle.util.ChunkUtils;
 import org.apache.flink.table.types.logical.RowType;
 
+import io.debezium.bean.StandardBeanNames;
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.base.ChangeEventQueue;
+import io.debezium.connector.base.QueueProviderServiceProvider;
+import io.debezium.connector.common.DebeziumHeaderProducerProvider;
+import io.debezium.converters.custom.CustomConverterServiceProvider;
+import io.debezium.processors.PostProcessorRegistryServiceProvider;
+import io.debezium.snapshot.SnapshotLockProvider;
+import io.debezium.snapshot.SnapshotQueryProvider;
+import io.debezium.snapshot.SnapshotterServiceProvider;
 import io.debezium.connector.oracle.OracleChangeEventSourceMetricsFactory;
 import io.debezium.connector.oracle.OracleConnectorConfig;
 import io.debezium.connector.oracle.OracleDatabaseSchema;
 import io.debezium.connector.oracle.OracleErrorHandler;
 import io.debezium.connector.oracle.OracleOffsetContext;
 import io.debezium.connector.oracle.OraclePartition;
-import io.debezium.connector.oracle.OracleStreamingChangeEventSourceMetrics;
 import io.debezium.connector.oracle.OracleTaskContext;
-import io.debezium.connector.oracle.OracleTopicSelector;
 import io.debezium.connector.oracle.SourceInfo;
-import io.debezium.connector.oracle.logminer.LogMinerOracleOffsetContextLoader;
+import io.debezium.connector.oracle.jdbc.OracleConnectionFactory;
+import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSourceMetrics;
+import io.debezium.connector.oracle.logminer.buffered.BufferedLogMinerOracleOffsetContextLoader;
 import io.debezium.data.Envelope;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
@@ -58,7 +69,9 @@ import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
 import io.debezium.schema.DataCollectionId;
-import io.debezium.schema.TopicSelector;
+import io.debezium.spi.topic.TopicNamingStrategy;
+import io.debezium.service.spi.ServiceRegistry;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Collect;
 import oracle.sql.ROWID;
 import org.apache.kafka.connect.data.Struct;
@@ -88,8 +101,10 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
     private OraclePartition partition;
 
     private SnapshotChangeEventSourceMetrics<OraclePartition> snapshotChangeEventSourceMetrics;
-    private OracleStreamingChangeEventSourceMetrics streamingChangeEventSourceMetrics;
-    private TopicSelector<TableId> topicSelector;
+    private LogMinerStreamingChangeEventSourceMetrics streamingChangeEventSourceMetrics;
+    private TopicNamingStrategy<TableId> topicNamingStrategy;
+    private OracleConnectionFactory connectionFactory;
+    private SnapshotterService snapshotterService;
     private JdbcSourceEventDispatcher<OraclePartition> dispatcher;
     private ChangeEventQueue<DataChangeEvent> queue;
     private OracleErrorHandler errorHandler;
@@ -105,21 +120,37 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
     public void configure(SourceSplitBase sourceSplitBase) {
         // initial stateful objects
         final OracleConnectorConfig connectorConfig = getDbzConnectorConfig();
-        this.topicSelector = OracleTopicSelector.defaultSelector(connectorConfig);
+        // Debezium 3.x resolves the snapshotter, custom converters and the header producer via the
+        // service registry instead of the old static SPI lookups. Flink bypasses BaseSourceTask, so
+        // the beans/providers BaseSourceTask#registerServiceProviders would install have to be
+        // registered here.
+        registerServiceProviders(connectorConfig);
+        this.snapshotterService =
+                connectorConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
+        this.topicNamingStrategy =
+                connectorConfig.getTopicNamingStrategy(CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
+        this.connectionFactory =
+                new OracleSourceConnectionFactory(
+                        OracleConnectionUtils.toJdbcConfiguration(connectorConfig.getJdbcConfig()),
+                        connection);
         EmbeddedFlinkDatabaseHistory.registerHistory(
                 sourceConfig
                         .getDbzConfiguration()
                         .getString(EmbeddedFlinkDatabaseHistory.DATABASE_HISTORY_INSTANCE_NAME),
                 sourceSplitBase.getTableSchemas().values());
-        this.databaseSchema = OracleUtils.createOracleDatabaseSchema(connectorConfig, connection);
+        this.taskContext = new OracleTaskContext(connectorConfig.getConfig(), connectorConfig);
+        // The DebeziumHeaderProducer service resolves the task context through the bean registry.
+        connectorConfig.getBeanRegistry().add(StandardBeanNames.CDC_SOURCE_TASK_CONTEXT, taskContext);
+        this.databaseSchema =
+                OracleUtils.createOracleDatabaseSchema(connectorConfig, connection, taskContext);
         // todo logMiner or xStream
         this.offsetContext =
                 loadStartingOffsetState(
-                        new LogMinerOracleOffsetContextLoader(connectorConfig), sourceSplitBase);
-        this.partition = new OraclePartition(connectorConfig.getLogicalName());
+                        new BufferedLogMinerOracleOffsetContextLoader(connectorConfig),
+                        sourceSplitBase);
+        this.partition =
+                new OraclePartition(connectorConfig.getLogicalName(), connectorConfig.getCatalogName());
         validateAndLoadDatabaseHistory(offsetContext, databaseSchema);
-
-        this.taskContext = new OracleTaskContext(connectorConfig, databaseSchema);
         final int queueSize =
                 sourceSplitBase.isSnapshotSplit()
                         ? getSourceConfig().getSplitSize()
@@ -140,7 +171,7 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
         this.dispatcher =
                 new JdbcSourceEventDispatcher<>(
                         connectorConfig,
-                        topicSelector,
+                        topicNamingStrategy,
                         databaseSchema,
                         queue,
                         connectorConfig.getTableFilters().dataCollectionFilter(),
@@ -149,18 +180,19 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
                         schemaNameAdjuster,
                         new OracleSchemaChangeEventHandler());
 
+        this.streamingChangeEventSourceMetrics =
+                new LogMinerStreamingChangeEventSourceMetrics(
+                        taskContext,
+                        queue,
+                        metadataProvider,
+                        connectorConfig,
+                        databaseSchema::tableIds);
         final OracleChangeEventSourceMetricsFactory changeEventSourceMetricsFactory =
-                new OracleChangeEventSourceMetricsFactory(
-                        new OracleStreamingChangeEventSourceMetrics(
-                                taskContext, queue, metadataProvider, connectorConfig));
+                new OracleChangeEventSourceMetricsFactory(streamingChangeEventSourceMetrics);
         this.snapshotChangeEventSourceMetrics =
                 changeEventSourceMetricsFactory.getSnapshotMetrics(
                         taskContext, queue, metadataProvider);
-        this.streamingChangeEventSourceMetrics =
-                (OracleStreamingChangeEventSourceMetrics)
-                        changeEventSourceMetricsFactory.getStreamingMetrics(
-                                taskContext, queue, metadataProvider);
-        this.errorHandler = new OracleErrorHandler(connectorConfig, queue);
+        this.errorHandler = new OracleErrorHandler(connectorConfig, queue, null);
     }
 
     @Override
@@ -170,6 +202,14 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
 
     public OracleSourceConnection getConnection() {
         return connection;
+    }
+
+    public OracleConnectionFactory getConnectionFactory() {
+        return connectionFactory;
+    }
+
+    public SnapshotterService getSnapshotterService() {
+        return snapshotterService;
     }
 
     @Override
@@ -186,7 +226,7 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
         return snapshotChangeEventSourceMetrics;
     }
 
-    public OracleStreamingChangeEventSourceMetrics getStreamingChangeEventSourceMetrics() {
+    public LogMinerStreamingChangeEventSourceMetrics getStreamingChangeEventSourceMetrics() {
         return streamingChangeEventSourceMetrics;
     }
 
@@ -284,6 +324,25 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
             OracleOffsetContext offset, OracleDatabaseSchema schema) {
         schema.initializeStorage();
         schema.recover(Offsets.of(partition, offset));
+    }
+
+    /**
+     * Registers the Debezium service providers on the config's {@link ServiceRegistry}, mirroring
+     * what {@code BaseSourceTask#registerServiceProviders} does for the Kafka Connect runtime.
+     * Debezium 3.x resolves the Snapshotter, CustomConverterRegistry, DebeziumHeaderProducer, etc.
+     * through this registry.
+     */
+    private static void registerServiceProviders(OracleConnectorConfig config) {
+        config.getBeanRegistry().add(StandardBeanNames.CONFIGURATION, config.getConfig());
+        config.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, config);
+        ServiceRegistry registry = config.getServiceRegistry();
+        registry.registerServiceProvider(new PostProcessorRegistryServiceProvider());
+        registry.registerServiceProvider(new SnapshotLockProvider());
+        registry.registerServiceProvider(new SnapshotQueryProvider());
+        registry.registerServiceProvider(new SnapshotterServiceProvider());
+        registry.registerServiceProvider(new DebeziumHeaderProducerProvider());
+        registry.registerServiceProvider(new CustomConverterServiceProvider());
+        registry.registerServiceProvider(new QueueProviderServiceProvider());
     }
 
     /** Copied from debezium for accessing here. */
