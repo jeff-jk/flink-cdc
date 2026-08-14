@@ -36,4 +36,31 @@ public class StoppableChangeEventSourceContext
     public boolean isRunning() {
         return isRunning;
     }
+
+    // Debezium 3.x additions: the pause/resume protocol used by blocking snapshots. Flink CDC
+    // performs chunk-based snapshots itself, so pausing is never requested.
+    @Override
+    public boolean isPaused() {
+        return false;
+    }
+
+    @Override
+    public void resumeStreaming() {
+        // no-op
+    }
+
+    @Override
+    public void waitSnapshotCompletion() {
+        // no-op
+    }
+
+    @Override
+    public void streamingPaused() {
+        // no-op
+    }
+
+    @Override
+    public void waitStreamingPaused() {
+        // no-op
+    }
 }

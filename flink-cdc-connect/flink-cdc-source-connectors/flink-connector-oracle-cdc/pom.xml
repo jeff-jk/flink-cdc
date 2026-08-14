@@ -33,6 +33,22 @@ limitations under the License.
     <name>flink-connector-oracle-cdc</name>
     <packaging>jar</packaging>
 
+    <dependencyManagement>
+        <dependencies>
+            <!--
+                geotools' gt-main transitively depends on javax.xml.bind:jaxb-api
+                2.3.0-b161121.1438, which only exists in the (http-only, therefore
+                maven-blocked) java.net repositories. Pin the equivalent release that is
+                published on Maven Central so dependency resolution succeeds.
+            -->
+            <dependency>
+                <groupId>javax.xml.bind</groupId>
+                <artifactId>jaxb-api</artifactId>
+                <version>2.3.1</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
     <dependencies>
         <dependency>
             <groupId>org.geotools</groupId>
@@ -76,7 +92,7 @@ limitations under the License.
 
         <dependency>
             <groupId>io.debezium</groupId>
-            <artifactId>debezium-core</artifactId>
+            <artifactId>debezium-connector-common</artifactId>
             <version>${debezium.version}</version>
             <type>test-jar</type>
             <scope>test</scope>
