@@ -32,10 +32,14 @@ import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.AbstractSnapshotChangeEventSource;
 import io.debezium.pipeline.source.spi.ChangeEventSource;
+import io.debezium.pipeline.notification.NotificationService;
+import io.debezium.pipeline.signal.actions.snapshotting.SnapshotConfiguration;
+import io.debezium.pipeline.source.SnapshottingTask;
 import io.debezium.pipeline.source.spi.SnapshotProgressListener;
 import io.debezium.pipeline.spi.ChangeRecordEmitter;
 import io.debezium.pipeline.spi.SnapshotResult;
 import io.debezium.relational.RelationalSnapshotChangeEventSource;
+import io.debezium.schema.SchemaFactory;
 import io.debezium.relational.SnapshotChangeRecordEmitter;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
@@ -51,6 +55,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.Collections;
 
 import static org.apache.flink.cdc.connectors.sqlserver.source.utils.SqlServerUtils.buildSplitScanQuery;
 import static org.apache.flink.cdc.connectors.sqlserver.source.utils.SqlServerUtils.readTableSplitDataStatement;
@@ -83,7 +88,10 @@ public class SqlServerScanFetchTask extends AbstractScanFetchTask {
                 snapshotSplitReadTask.execute(
                         changeEventSourceContext,
                         sourceFetchContext.getPartition(),
-                        sourceFetchContext.getOffsetContext());
+                        sourceFetchContext.getOffsetContext(),
+                        snapshotSplitReadTask.getSnapshottingTask(
+                                sourceFetchContext.getPartition(),
+                                sourceFetchContext.getOffsetContext()));
         // execute stream read task
         if (!snapshotResult.isCompletedOrSkipped()) {
             taskRunning = false;
@@ -131,6 +139,7 @@ public class SqlServerScanFetchTask extends AbstractScanFetchTask {
         // task to read binlog and backfill for current split
         return new SqlServerStreamFetchTask.StreamSplitReadTask(
                 new SqlServerConnectorConfig(dezConf),
+                context.getSnapshotterService(),
                 context.getConnection(),
                 context.getMetaDataConnection(),
                 context.getEventDispatcher(),
@@ -169,7 +178,16 @@ public class SqlServerScanFetchTask extends AbstractScanFetchTask {
                 EventDispatcher<SqlServerPartition, TableId> eventDispatcher,
                 EventDispatcher.SnapshotReceiver<SqlServerPartition> snapshotReceiver,
                 SnapshotSplit snapshotSplit) {
-            super(connectorConfig, snapshotProgressListener);
+            super(
+                    connectorConfig,
+                    snapshotProgressListener,
+                    // Debezium 3.x requires a NotificationService; Flink CDC does not use
+                    // Debezium notifications, so wire an empty channel list.
+                    new NotificationService<>(
+                            Collections.emptyList(),
+                            connectorConfig,
+                            SchemaFactory.get(),
+                            eventDispatcher::enqueueNotification));
             this.offsetContext = previousOffset;
             this.connectorConfig = connectorConfig;
             this.databaseSchema = databaseSchema;
@@ -185,12 +203,12 @@ public class SqlServerScanFetchTask extends AbstractScanFetchTask {
         public SnapshotResult<SqlServerOffsetContext> execute(
                 ChangeEventSourceContext context,
                 SqlServerPartition partition,
-                SqlServerOffsetContext previousOffset)
+                SqlServerOffsetContext previousOffset,
+                SnapshottingTask snapshottingTask)
                 throws InterruptedException {
-            SnapshottingTask snapshottingTask = getSnapshottingTask(partition, previousOffset);
             final SqlServerSnapshotContext ctx;
             try {
-                ctx = prepare(partition);
+                ctx = prepare(partition, false);
             } catch (Exception e) {
                 LOG.error("Failed to initialize snapshot context.", e);
                 throw new RuntimeException(e);
@@ -222,13 +240,27 @@ public class SqlServerScanFetchTask extends AbstractScanFetchTask {
         }
 
         @Override
-        protected SnapshottingTask getSnapshottingTask(
+        public SnapshottingTask getSnapshottingTask(
                 SqlServerPartition partition, SqlServerOffsetContext previousOffset) {
-            return new SnapshottingTask(false, true);
+            // Debezium 3.x: SnapshottingTask gained the data/table collection filters and the
+            // on-demand flag.
+            return new SnapshottingTask(
+                    false, true, Collections.emptyList(), Collections.emptyMap(), false);
         }
 
         @Override
-        protected SqlServerSnapshotContext prepare(SqlServerPartition partition) throws Exception {
+        public SnapshottingTask getBlockingSnapshottingTask(
+                SqlServerPartition partition,
+                SqlServerOffsetContext previousOffset,
+                SnapshotConfiguration snapshotConfiguration) {
+            // Flink CDC never triggers Debezium blocking snapshots (chunked snapshots are handled
+            // by the Flink source framework), so reuse the standard snapshotting task.
+            return getSnapshottingTask(partition, previousOffset);
+        }
+
+        @Override
+        protected SqlServerSnapshotContext prepare(SqlServerPartition partition, boolean onDemand)
+                throws Exception {
             return new SqlServerSnapshotContext(partition);
         }
 
@@ -284,7 +316,7 @@ public class SqlServerScanFetchTask extends AbstractScanFetchTask {
                 while (rs.next()) {
                     rows++;
                     final Object[] row =
-                            jdbcConnection.rowToArray(table, databaseSchema, rs, columnArray);
+                            jdbcConnection.rowToArray(table, rs, columnArray);
                     if (logTimer.expired()) {
                         long stop = clock.currentTimeInMillis();
                         LOG.info(
@@ -316,7 +348,11 @@ public class SqlServerScanFetchTask extends AbstractScanFetchTask {
                 SqlServerSnapshotContext snapshotContext, TableId tableId, Object[] row) {
             snapshotContext.offset.event(tableId, clock.currentTime());
             return new SnapshotChangeRecordEmitter<>(
-                    snapshotContext.partition, snapshotContext.offset, row, clock);
+                    snapshotContext.partition,
+                    snapshotContext.offset,
+                    row,
+                    clock,
+                    connectorConfig);
         }
 
         private Threads.Timer getTableScanLogTimer() {
@@ -328,7 +364,7 @@ public class SqlServerScanFetchTask extends AbstractScanFetchTask {
                         SqlServerPartition, SqlServerOffsetContext> {
 
             public SqlServerSnapshotContext(SqlServerPartition partition) throws SQLException {
-                super(partition, "");
+                super(partition, "", false);
             }
         }
     }
@@ -347,6 +383,33 @@ public class SqlServerScanFetchTask extends AbstractScanFetchTask {
         @Override
         public boolean isRunning() {
             return taskRunning;
+        }
+
+        // Debezium 3.x additions: the pause/resume protocol used by blocking snapshots. Flink CDC
+        // performs chunk-based snapshots itself, so pausing is never requested.
+        @Override
+        public boolean isPaused() {
+            return false;
+        }
+
+        @Override
+        public void resumeStreaming() {
+            // no-op
+        }
+
+        @Override
+        public void waitSnapshotCompletion() {
+            // no-op
+        }
+
+        @Override
+        public void streamingPaused() {
+            // no-op
+        }
+
+        @Override
+        public void waitStreamingPaused() {
+            // no-op
         }
     }
 }
