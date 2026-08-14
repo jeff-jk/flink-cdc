@@ -27,6 +27,7 @@ import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
 import org.apache.flink.util.FlinkRuntimeException;
 
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
+import io.debezium.bean.StandardBeanNames;
 import io.debezium.connector.AbstractSourceInfo;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.mysql.gtid.MySqlGtidSet;
@@ -118,8 +119,6 @@ public class StatefulTaskContext implements AutoCloseable {
         // Debezium 3.x resolves the Snapshotter / CustomConverterRegistry / DebeziumHeaderProducer
         // through the connector's service registry, which BaseSourceTask normally populates.
         DebeziumUtils.registerServiceProviders(connectorConfig);
-        this.snapshotterService =
-                connectorConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
         this.topicNamingStrategy =
                 connectorConfig.getTopicNamingStrategy(MySqlConnectorConfig.TOPIC_NAMING_STRATEGY);
         EmbeddedFlinkDatabaseHistory.registerHistory(
@@ -131,6 +130,12 @@ public class StatefulTaskContext implements AutoCloseable {
         Optional.ofNullable(databaseSchema).ifPresent(MySqlDatabaseSchema::close);
         // The task context has to exist before the schema in Debezium 3.x.
         this.taskContext = new MySqlTaskContextImpl(connectorConfig, binaryLogClient);
+        // The DebeziumHeaderProducer service resolves the task context through the bean registry.
+        connectorConfig
+                .getBeanRegistry()
+                .add(StandardBeanNames.CDC_SOURCE_TASK_CONTEXT, taskContext);
+        this.snapshotterService =
+                connectorConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
         this.databaseSchema =
                 DebeziumUtils.createMySqlDatabaseSchema(
                         connectorConfig, tableIdCaseInsensitive, taskContext);
