@@ -49,40 +49,40 @@ class GtidUtilsTest {
         return Stream.of(
                 Arguments.of(
                         "Basic example with a straightforward subset",
-                        "A:1-100",
-                        "A:1-50:63-100",
-                        "A:1-50:63-100"),
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-50:63-100",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-50:63-100"),
                 Arguments.of(
                         "Multiple intervals with gaps in restored",
-                        "A:1-100",
-                        "A:45-80:83-90:92-98",
-                        "A:1-80:83-90:92-98"),
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:45-80:83-90:92-98",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-80:83-90:92-98"),
                 Arguments.of(
                         "Server has disjoint intervals, restored partially overlaps",
-                        "A:1-50:60-90:95-200",
-                        "A:45-50:65-70:96-100",
-                        "A:1-50:65-70:96-100"),
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-50:60-90:95-200",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:45-50:65-70:96-100",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-50:65-70:96-100"),
                 Arguments.of(
                         "Restored partially covers server range",
-                        "A:1-100:102-200",
-                        "A:106-150:152-200",
-                        "A:1-100:102-150:152-200"),
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100:102-200",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:106-150:152-200",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100:102-150:152-200"),
                 Arguments.of(
                         "Restored end exceeds server range",
-                        "A:1-100,B:1-200:205-300",
-                        "A:1-110,B:1-201:210-230:245-305",
-                        "A:1-100,B:1-200:210-230:245-300"),
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-200:205-300",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-110,bbbbbbbb-0000-0000-0000-00000000000b:1-201:210-230:245-305",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-200:210-230:245-300"),
                 Arguments.of(
                         "Multiple UUIDs with different overlaps",
-                        "A:1-100,B:1-50",
-                        "A:45-80,B:30-60,C:1-20",
-                        "A:1-80,B:1-50,C:1-20"),
-                Arguments.of("Restored starts after server ends", "A:1-100", "A:80-150", "A:1-100"),
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-50",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:45-80,bbbbbbbb-0000-0000-0000-00000000000b:30-60,cccccccc-0000-0000-0000-00000000000c:1-20",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-80,bbbbbbbb-0000-0000-0000-00000000000b:1-50,cccccccc-0000-0000-0000-00000000000c:1-20"),
+                Arguments.of("Restored starts after server ends", "aaaaaaaa-0000-0000-0000-00000000000a:1-100", "aaaaaaaa-0000-0000-0000-00000000000a:80-150", "aaaaaaaa-0000-0000-0000-00000000000a:1-100"),
                 Arguments.of(
                         "Complex overlapping intervals",
-                        "A:1-20:30-50:60-80",
-                        "A:15-35:45-65:75-85",
-                        "A:1-20:30-35:45-50:60-65:75-80"));
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-20:30-50:60-80",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:15-35:45-65:75-85",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-20:30-35:45-50:60-65:75-80"));
     }
 
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} for FLINK-39149. */
@@ -129,52 +129,52 @@ class GtidUtilsTest {
         return Stream.of(
                 Arguments.of(
                         "Old channel with non-contiguous GTID, new channel present",
-                        "aaa-111:1-10000,bbb-222:1-3000",
-                        "aaa-111:5000-8000",
-                        "aaa-111:1-8000,bbb-222:1-3000"),
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:5000-8000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-8000,bbbbbbbb-2222-2222-2222-222222222222:1-3000"),
                 Arguments.of(
                         "Mixed old channels (contiguous and non-contiguous) with new channel",
-                        "aaa-111:1-10000,bbb-222:1-3000,ccc-333:1-5000",
-                        "aaa-111:5000-8000,bbb-222:1-2000",
-                        "aaa-111:1-8000,bbb-222:1-2000,ccc-333:1-5000"),
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000,cccccccc-3333-3333-3333-333333333333:1-5000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:5000-8000,bbbbbbbb-2222-2222-2222-222222222222:1-2000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-8000,bbbbbbbb-2222-2222-2222-222222222222:1-2000,cccccccc-3333-3333-3333-333333333333:1-5000"),
                 Arguments.of(
                         "All old channels, no new channels",
-                        "aaa-111:1-10000,bbb-222:1-3000",
-                        "aaa-111:1-8000,bbb-222:1-2000",
-                        "aaa-111:1-8000,bbb-222:1-2000"),
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-8000,bbbbbbbb-2222-2222-2222-222222222222:1-2000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-8000,bbbbbbbb-2222-2222-2222-222222222222:1-2000"),
                 Arguments.of(
                         "Contiguous checkpoint GTID, no regression",
-                        "aaa-111:1-10000,bbb-222:1-3000",
-                        "aaa-111:1-8000",
-                        "aaa-111:1-8000,bbb-222:1-3000"),
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-8000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-8000,bbbbbbbb-2222-2222-2222-222222222222:1-3000"),
                 Arguments.of(
                         "Only new channels, checkpoint has unknown UUID",
-                        "aaa-111:1-10000,bbb-222:1-3000",
-                        "xxx-999:1-500",
-                        "aaa-111:1-10000,bbb-222:1-3000,xxx-999:1-500"));
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000",
+                        "ffffffff-9999-9999-9999-999999999999:1-500",
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000,ffffffff-9999-9999-9999-999999999999:1-500"));
     }
 
     @Test
     void testMergingGtidSets() {
-        MySqlGtidSet base = new MySqlGtidSet("A:1-100");
-        MySqlGtidSet toMerge = new MySqlGtidSet("A:1-10");
-        assertThat(mergeGtidSetInto(base, toMerge)).hasToString("A:1-100");
+        MySqlGtidSet base = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-100");
+        MySqlGtidSet toMerge = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-10");
+        assertThat(mergeGtidSetInto(base, toMerge)).hasToString("aaaaaaaa-0000-0000-0000-00000000000a:1-100");
 
-        base = new MySqlGtidSet("A:1-100");
-        toMerge = new MySqlGtidSet("C:1-10");
-        assertThat(mergeGtidSetInto(base, toMerge)).hasToString("A:1-100,C:1-10");
-        base = new MySqlGtidSet("A:1-100,B:1-100");
-        toMerge = new MySqlGtidSet("A:1-10,C:1-10");
-        assertThat(mergeGtidSetInto(base, toMerge)).hasToString("A:1-100,B:1-100,C:1-10");
+        base = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-100");
+        toMerge = new MySqlGtidSet("cccccccc-0000-0000-0000-00000000000c:1-10");
+        assertThat(mergeGtidSetInto(base, toMerge)).hasToString("aaaaaaaa-0000-0000-0000-00000000000a:1-100,cccccccc-0000-0000-0000-00000000000c:1-10");
+        base = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-100");
+        toMerge = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-10,cccccccc-0000-0000-0000-00000000000c:1-10");
+        assertThat(mergeGtidSetInto(base, toMerge)).hasToString("aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-100,cccccccc-0000-0000-0000-00000000000c:1-10");
     }
 
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} with {@code gtidSourceFilter}. */
     @Test
     void testLatestModeGtidMergeWithSourceFilter() {
         MySqlGtidSet availableServerGtidSet =
-                new MySqlGtidSet("aaa-111:1-10000,bbb-222:1-3000,ccc-333:1-5000");
-        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaa-111:5000-8000,bbb-222:1-2000");
-        Predicate<String> gtidSourceFilter = uuid -> !uuid.equals("ccc-333");
+                new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000,cccccccc-3333-3333-3333-333333333333:1-5000");
+        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:5000-8000,bbbbbbbb-2222-2222-2222-222222222222:1-2000");
+        Predicate<String> gtidSourceFilter = uuid -> !uuid.equals("cccccccc-3333-3333-3333-333333333333");
 
         MySqlGtidSet mergedGtidSet =
                 computeLatestModeGtidSet(
@@ -183,28 +183,28 @@ class GtidUtilsTest {
                         checkpointGtidSet,
                         gtidSourceFilter);
 
-        assertThat(mergedGtidSet.toString()).contains("aaa-111:1-8000");
-        assertThat(mergedGtidSet.toString()).contains("bbb-222:1-2000");
-        assertThat(mergedGtidSet.toString()).doesNotContain("ccc-333");
+        assertThat(mergedGtidSet.toString()).contains("aaaaaaaa-1111-1111-1111-111111111111:1-8000");
+        assertThat(mergedGtidSet.toString()).contains("bbbbbbbb-2222-2222-2222-222222222222:1-2000");
+        assertThat(mergedGtidSet.toString()).doesNotContain("cccccccc-3333-3333-3333-333333333333");
     }
 
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} with purged GTID. */
     @Test
     void testLatestModeGtidMergeWithPurgedGtid() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaa-111:50-10000,bbb-222:1-3000");
-        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("aaa-111:1-49");
-        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaa-111:5000-8000");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:50-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000");
+        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-49");
+        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:5000-8000");
 
         MySqlGtidSet mergedGtidSet =
                 computeLatestModeGtidSet(
                         availableServerGtidSet, purgedServerGtid, checkpointGtidSet, null);
 
-        assertThat(mergedGtidSet.toString()).contains("aaa-111:50-8000");
-        assertThat(mergedGtidSet.toString()).contains("bbb-222:1-3000");
+        assertThat(mergedGtidSet.toString()).contains("aaaaaaaa-1111-1111-1111-111111111111:50-8000");
+        assertThat(mergedGtidSet.toString()).contains("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
 
         // Verify no pre-checkpoint replay
         MySqlGtidSet transactionsToSend = availableServerGtidSet.subtract(mergedGtidSet);
-        MySqlGtidSet.UUIDSet aaaToSend = transactionsToSend.forServerWithId("aaa-111");
+        MySqlGtidSet.UUIDSet aaaToSend = transactionsToSend.forServerWithId("aaaaaaaa-1111-1111-1111-111111111111");
         if (aaaToSend != null) {
             for (MySqlGtidSet.Interval interval : aaaToSend.getIntervals()) {
                 assertThat(interval.getStart())
@@ -217,15 +217,15 @@ class GtidUtilsTest {
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} with a completely purged UUID. */
     @Test
     void testLatestModeGtidMergeWithFullyPurgedChannel() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("bbb-222:1-3000");
-        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("aaa-111:1-500");
-        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaa-111:200-400");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
+        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-500");
+        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:200-400");
 
         MySqlGtidSet mergedGtidSet =
                 computeLatestModeGtidSet(
                         availableServerGtidSet, purgedServerGtid, checkpointGtidSet, null);
 
-        assertThat(mergedGtidSet.toString()).contains("aaa-111:1-400");
-        assertThat(mergedGtidSet.toString()).contains("bbb-222:1-3000");
+        assertThat(mergedGtidSet.toString()).contains("aaaaaaaa-1111-1111-1111-111111111111:1-400");
+        assertThat(mergedGtidSet.toString()).contains("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
     }
 }

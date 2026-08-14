@@ -40,61 +40,61 @@ class FilterGtidSetTest {
 
     @Test
     void testFilterGtidSetLatestModeFixesNonContiguousGtid() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaa-111:1-10000,bbb-222:1-3000");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000");
         MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
         MySqlGtidSet result =
                 MySqlConnection.filterGtidSet(
                         null,
-                        "aaa-111:5000-8000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:5000-8000",
                         availableServerGtidSet,
                         purgedServerGtid,
                         LATEST);
 
-        assertThat(result.toString()).contains("aaa-111:1-8000");
-        assertThat(result.toString()).contains("bbb-222:1-3000");
+        assertThat(result.toString()).contains("aaaaaaaa-1111-1111-1111-111111111111:1-8000");
+        assertThat(result.toString()).contains("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
     }
 
     @Test
     void testFilterGtidSetLatestModeWithSourceFilter() {
-        Predicate<String> excludeCcc = uuid -> !uuid.equals("ccc-333");
+        Predicate<String> excludeCcc = uuid -> !uuid.equals("cccccccc-3333-3333-3333-333333333333");
         MySqlGtidSet availableServerGtidSet =
-                new MySqlGtidSet("aaa-111:1-10000,bbb-222:1-3000,ccc-333:1-5000");
+                new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000,cccccccc-3333-3333-3333-333333333333:1-5000");
         MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
         MySqlGtidSet result =
                 MySqlConnection.filterGtidSet(
                         excludeCcc,
-                        "aaa-111:5000-8000,bbb-222:1-2000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:5000-8000,bbbbbbbb-2222-2222-2222-222222222222:1-2000",
                         availableServerGtidSet,
                         purgedServerGtid,
                         LATEST);
 
-        assertThat(result.toString()).contains("aaa-111:1-8000");
-        assertThat(result.toString()).contains("bbb-222:1-2000");
-        assertThat(result.toString()).doesNotContain("ccc-333");
+        assertThat(result.toString()).contains("aaaaaaaa-1111-1111-1111-111111111111:1-8000");
+        assertThat(result.toString()).contains("bbbbbbbb-2222-2222-2222-222222222222:1-2000");
+        assertThat(result.toString()).doesNotContain("cccccccc-3333-3333-3333-333333333333");
     }
 
     @Test
     void testFilterGtidSetEarliestModeNotAffected() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaa-111:1-10000,bbb-222:1-3000");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000");
         MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
         MySqlGtidSet result =
                 MySqlConnection.filterGtidSet(
                         null,
-                        "aaa-111:5000-8000",
+                        "aaaaaaaa-1111-1111-1111-111111111111:5000-8000",
                         availableServerGtidSet,
                         purgedServerGtid,
                         EARLIEST);
 
-        assertThat(result.toString()).contains("aaa-111:1-8000");
-        assertThat(result.forServerWithId("bbb-222")).isNull();
+        assertThat(result.toString()).contains("aaaaaaaa-1111-1111-1111-111111111111:1-8000");
+        assertThat(result.forServerWithId("bbbbbbbb-2222-2222-2222-222222222222")).isNull();
     }
 
     @Test
     void testFilterGtidSetReturnsNullWhenNoGtid() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaa-111:1-10000");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000");
         MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
         MySqlGtidSet result =

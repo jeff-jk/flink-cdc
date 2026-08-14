@@ -151,7 +151,9 @@ public class GtidUtils {
 
                 MySqlGtidSet.UUIDSet mergedUuidSet =
                         new MySqlGtidSet.UUIDSet(
-                                restoredUuidSet.getUUID(), restoredUuidSet.getTag(), merged);
+                                restoredUuidSet.getUUID(),
+                                restoredUuidSet.getTag(),
+                                collapseAdjacent(merged));
 
                 newSet.put(keyOf(restoredUuidSet), mergedUuidSet);
             } else {
@@ -159,6 +161,39 @@ public class GtidUtils {
             }
         }
         return new MySqlGtidSet(newSet);
+    }
+
+    /**
+     * Sorts and collapses adjacent/overlapping intervals.
+     *
+     * <p>Debezium 1.9's {@code GtidSet.UUIDSet} collapsed adjacent intervals in <em>every</em>
+     * constructor, so Flink's original implementation got this for free by round-tripping through
+     * {@code com.github.shyiko.mysql.binlog.GtidSet.UUIDSet}. Debezium 3.6's {@link
+     * MySqlGtidSet.UUIDSet} only collapses in the binlog-client-backed constructor, so without this
+     * the merged set renders as {@code uuid:1-4999:5000-8000} instead of {@code uuid:1-8000}.
+     */
+    private static List<MySqlGtidSet.Interval> collapseAdjacent(
+            List<MySqlGtidSet.Interval> intervals) {
+        if (intervals.size() < 2) {
+            return intervals;
+        }
+        List<MySqlGtidSet.Interval> sorted = new ArrayList<>(intervals);
+        Collections.sort(sorted);
+        List<MySqlGtidSet.Interval> collapsed = new ArrayList<>();
+        long start = sorted.get(0).getStart();
+        long end = sorted.get(0).getEnd();
+        for (int i = 1; i < sorted.size(); i++) {
+            MySqlGtidSet.Interval next = sorted.get(i);
+            if (next.getStart() <= end + 1) {
+                end = Math.max(end, next.getEnd());
+            } else {
+                collapsed.add(new MySqlGtidSet.Interval(start, end));
+                start = next.getStart();
+                end = next.getEnd();
+            }
+        }
+        collapsed.add(new MySqlGtidSet.Interval(start, end));
+        return collapsed;
     }
 
     private static long getMinIntervalStart(List<MySqlGtidSet.Interval> intervals) {
