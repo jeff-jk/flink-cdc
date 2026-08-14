@@ -96,7 +96,7 @@ limitations under the License.
 
         <dependency>
             <groupId>io.debezium</groupId>
-            <artifactId>debezium-core</artifactId>
+            <artifactId>debezium-connector-common</artifactId>
             <version>${debezium.version}</version>
             <type>test-jar</type>
             <scope>test</scope>

@@ -15,7 +15,7 @@
  * limitations under the License.
  */
 
-package io.debezium.connector.mysql;
+package io.debezium.connector.mysql.gtid;
 
 import java.util.ArrayList;
 import java.util.Collections;
@@ -23,9 +23,18 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.Predicate;
 
-/** Utils for handling GTIDs. */
+/**
+ * Utils for handling GTIDs.
+ *
+ * <p>Flink-authored (no vanilla Debezium counterpart). Ported from Debezium 1.9.8's {@code
+ * io.debezium.connector.mysql.GtidSet} model to Debezium 3.6's {@link MySqlGtidSet}. The class lives
+ * in {@code io.debezium.connector.mysql.gtid} (rather than {@code io.debezium.connector.mysql}) so
+ * that it can reach {@link MySqlGtidSet}'s {@code protected} constructors, which are the only way to
+ * build a {@link MySqlGtidSet} from computed intervals.
+ */
 public class GtidUtils {
 
     /**
@@ -40,8 +49,10 @@ public class GtidUtils {
      * @param checkpointGtidSet the GTID set restored from checkpoint
      * @return the fixed GTID set for old channels
      */
-    public static GtidSet fixOldChannelsGtidSet(
-            GtidSet availableServerGtidSet, GtidSet purgedServerGtid, GtidSet checkpointGtidSet) {
+    public static MySqlGtidSet fixOldChannelsGtidSet(
+            MySqlGtidSet availableServerGtidSet,
+            MySqlGtidSet purgedServerGtid,
+            MySqlGtidSet checkpointGtidSet) {
         return fixRestoredGtidSet(
                 mergeGtidSetInto(
                         availableServerGtidSet.retainAll(
@@ -63,23 +74,23 @@ public class GtidUtils {
      * @param gtidSourceFilter optional predicate to filter GTID source UUIDs; may be null
      * @return the merged GTID set suitable for binlog subscription
      */
-    public static GtidSet computeLatestModeGtidSet(
-            GtidSet availableServerGtidSet,
-            GtidSet purgedServerGtid,
-            GtidSet checkpointGtidSet,
+    public static MySqlGtidSet computeLatestModeGtidSet(
+            MySqlGtidSet availableServerGtidSet,
+            MySqlGtidSet purgedServerGtid,
+            MySqlGtidSet checkpointGtidSet,
             Predicate<String> gtidSourceFilter) {
-        final GtidSet relevantAvailableServerGtidSet =
+        final MySqlGtidSet relevantAvailableServerGtidSet =
                 (gtidSourceFilter != null)
                         ? availableServerGtidSet.retainAll(gtidSourceFilter)
                         : availableServerGtidSet;
 
         // Step 1: Fix old channels' GTID ranges
-        GtidSet fixedOldChannelsGtid =
+        MySqlGtidSet fixedOldChannelsGtid =
                 fixOldChannelsGtidSet(
                         relevantAvailableServerGtidSet, purgedServerGtid, checkpointGtidSet);
 
         // Step 2: For new channels, use server's full GTID to skip all history
-        GtidSet newChannelsGtid =
+        MySqlGtidSet newChannelsGtid =
                 relevantAvailableServerGtidSet.retainAll(
                         uuid -> checkpointGtidSet.forServerWithId(uuid) == null);
 
@@ -89,37 +100,37 @@ public class GtidUtils {
 
     /**
      * This method corrects the GTID set that has been restored from a state or checkpoint using the
-     * GTID set fetched from the server via SHOW MASTER STATUS. During the correction process, the
-     * restored GTID set is adjusted according to the server's GTID set to ensure it does not exceed
-     * the latter. For each UUID in the restored GTID set, if it exists in the server's GTID set,
-     * then it will be adjusted according to the server's GTID set; if it does not exist in the
+     * GTID set fetched from the server via SHOW BINARY LOG STATUS. During the correction process,
+     * the restored GTID set is adjusted according to the server's GTID set to ensure it does not
+     * exceed the latter. For each UUID in the restored GTID set, if it exists in the server's GTID
+     * set, then it will be adjusted according to the server's GTID set; if it does not exist in the
      * server's GTID set, it will be directly added to the new GTID set.
      */
-    public static GtidSet fixRestoredGtidSet(GtidSet serverGtidSet, GtidSet restoredGtidSet) {
-        Map<String, GtidSet.UUIDSet> newSet = new HashMap<>();
-        serverGtidSet.getUUIDSets().forEach(uuidSet -> newSet.put(uuidSet.getUUID(), uuidSet));
-        for (GtidSet.UUIDSet restoredUuidSet : restoredGtidSet.getUUIDSets()) {
-            GtidSet.UUIDSet serverUuidSet = newSet.get(restoredUuidSet.getUUID());
+    public static MySqlGtidSet fixRestoredGtidSet(
+            MySqlGtidSet serverGtidSet, MySqlGtidSet restoredGtidSet) {
+        Map<String, MySqlGtidSet.UUIDSet> newSet = new HashMap<>();
+        serverGtidSet.getUUIDSets().forEach(uuidSet -> newSet.put(keyOf(uuidSet), uuidSet));
+        for (MySqlGtidSet.UUIDSet restoredUuidSet : restoredGtidSet.getUUIDSets()) {
+            MySqlGtidSet.UUIDSet serverUuidSet = newSet.get(keyOf(restoredUuidSet));
             if (serverUuidSet != null) {
-                List<GtidSet.Interval> serverIntervals = serverUuidSet.getIntervals();
-                List<GtidSet.Interval> restoredIntervals = restoredUuidSet.getIntervals();
+                List<MySqlGtidSet.Interval> serverIntervals = serverUuidSet.getIntervals();
+                List<MySqlGtidSet.Interval> restoredIntervals = restoredUuidSet.getIntervals();
 
                 long earliestRestoredTx = getMinIntervalStart(restoredIntervals);
 
-                List<com.github.shyiko.mysql.binlog.GtidSet.Interval> merged = new ArrayList<>();
+                List<MySqlGtidSet.Interval> merged = new ArrayList<>();
 
                 // Process each server interval
-                for (GtidSet.Interval serverInterval : serverIntervals) {
+                for (MySqlGtidSet.Interval serverInterval : serverIntervals) {
                     // First, check if any part comes before earliest restored
                     if (serverInterval.getStart() < earliestRestoredTx) {
                         long end = Math.min(serverInterval.getEnd(), earliestRestoredTx - 1);
                         merged.add(
-                                new com.github.shyiko.mysql.binlog.GtidSet.Interval(
-                                        serverInterval.getStart(), end));
+                                new MySqlGtidSet.Interval(serverInterval.getStart(), end));
                     }
 
                     // Then check for overlaps with restored intervals
-                    for (GtidSet.Interval restoredInterval : restoredIntervals) {
+                    for (MySqlGtidSet.Interval restoredInterval : restoredIntervals) {
                         if (serverInterval.getStart() <= restoredInterval.getEnd()
                                 && serverInterval.getEnd() >= restoredInterval.getStart()) {
                             // There's an overlap - add the intersection
@@ -131,28 +142,28 @@ public class GtidUtils {
 
                             if (intersectionStart <= intersectionEnd) {
                                 merged.add(
-                                        new com.github.shyiko.mysql.binlog.GtidSet.Interval(
+                                        new MySqlGtidSet.Interval(
                                                 intersectionStart, intersectionEnd));
                             }
                         }
                     }
                 }
 
-                GtidSet.UUIDSet mergedUuidSet =
-                        new GtidSet.UUIDSet(
-                                new com.github.shyiko.mysql.binlog.GtidSet.UUIDSet(
-                                        restoredUuidSet.getUUID(), merged));
+                MySqlGtidSet.UUIDSet mergedUuidSet =
+                        new MySqlGtidSet.UUIDSet(
+                                restoredUuidSet.getUUID(), restoredUuidSet.getTag(), merged);
 
-                newSet.put(restoredUuidSet.getUUID(), mergedUuidSet);
+                newSet.put(keyOf(restoredUuidSet), mergedUuidSet);
             } else {
-                newSet.put(restoredUuidSet.getUUID(), restoredUuidSet);
+                newSet.put(keyOf(restoredUuidSet), restoredUuidSet);
             }
         }
-        return new GtidSet(newSet);
+        return new MySqlGtidSet(newSet);
     }
 
-    private static long getMinIntervalStart(List<GtidSet.Interval> intervals) {
-        return Collections.min(intervals, Comparator.comparingLong(GtidSet.Interval::getStart))
+    private static long getMinIntervalStart(List<MySqlGtidSet.Interval> intervals) {
+        return Collections.min(
+                        intervals, Comparator.comparingLong(MySqlGtidSet.Interval::getStart))
                 .getStart();
     }
 
@@ -160,14 +171,24 @@ public class GtidUtils {
      * This method merges one GTID set (toMerge) into another (base), without overwriting the
      * existing elements in the base GTID set.
      */
-    public static GtidSet mergeGtidSetInto(GtidSet base, GtidSet toMerge) {
-        Map<String, GtidSet.UUIDSet> newSet = new HashMap<>();
-        base.getUUIDSets().forEach(uuidSet -> newSet.put(uuidSet.getUUID(), uuidSet));
-        for (GtidSet.UUIDSet uuidSet : toMerge.getUUIDSets()) {
-            if (!newSet.containsKey(uuidSet.getUUID())) {
-                newSet.put(uuidSet.getUUID(), uuidSet);
+    public static MySqlGtidSet mergeGtidSetInto(MySqlGtidSet base, MySqlGtidSet toMerge) {
+        Map<String, MySqlGtidSet.UUIDSet> newSet = new HashMap<>();
+        base.getUUIDSets().forEach(uuidSet -> newSet.put(keyOf(uuidSet), uuidSet));
+        for (MySqlGtidSet.UUIDSet uuidSet : toMerge.getUUIDSets()) {
+            if (!newSet.containsKey(keyOf(uuidSet))) {
+                newSet.put(keyOf(uuidSet), uuidSet);
             }
         }
-        return new GtidSet(newSet);
+        return new MySqlGtidSet(newSet);
+    }
+
+    /**
+     * Rebuilds the key that {@link MySqlGtidSet} uses internally for its {@code uuidSetsByServerId}
+     * map. Debezium 3.6 keys by "tagged source id" (lower-cased uuid + NUL + tag) to support MySQL
+     * 8.4 tagged GTIDs; the private {@code UUIDSet#getKey} is not reachable, so it is recomputed
+     * here. Must stay in sync with {@code MySqlGtidSet#tsidKey}.
+     */
+    private static String keyOf(MySqlGtidSet.UUIDSet uuidSet) {
+        return uuidSet.getUUID().toLowerCase() + '\0' + Objects.toString(uuidSet.getTag(), "");
     }
 }
