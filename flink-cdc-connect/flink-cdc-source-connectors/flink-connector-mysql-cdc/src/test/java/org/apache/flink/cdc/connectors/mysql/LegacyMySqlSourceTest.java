@@ -1218,6 +1218,16 @@ public class LegacyMySqlSourceTest extends LegacyMySqlTestBase {
         }
     }
 
+    /**
+     * Debezium 1.9 wrote a boolean {@code true} into the {@code snapshot} offset field; Debezium
+     * 3.x writes the snapshot mode name (e.g. {@code INITIAL}) instead. Accept both so the
+     * assertion keeps testing "this history record was produced during the snapshot".
+     */
+    private static boolean isSnapshotMarker(String snapshotField) {
+        Assertions.assertThat(snapshotField).as("$.position.snapshot").isNotNull();
+        return !"false".equalsIgnoreCase(snapshotField);
+    }
+
     private void assertHistoryState(
             TestingListState<String> historyState, boolean useLegacyImplementation) {
         Assertions.assertThat(historyState.list).isNotEmpty();
@@ -1245,9 +1255,11 @@ public class LegacyMySqlSourceTest extends LegacyMySqlTestBase {
                                     history ->
                                             JsonPath.read(history, "$.source.server")
                                                             .equals("mysql_binlog_source")
-                                                    && JsonPath.read(history, "$.position.snapshot")
-                                                            .toString()
-                                                            .equals("true")
+                                                    && isSnapshotMarker(
+                                                            JsonPath.read(
+                                                                            history,
+                                                                            "$.position.snapshot")
+                                                                    .toString())
                                                     && JsonPath.read(history, "$.ddl")
                                                             .toString()
                                                             .startsWith("CREATE TABLE `products`"));
