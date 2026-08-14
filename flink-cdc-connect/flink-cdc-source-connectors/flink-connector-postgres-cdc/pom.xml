@@ -85,9 +85,11 @@ limitations under the License.
             <scope>test</scope>
         </dependency>
 
+        <!-- Debezium 3.x: debezium-core was renamed to debezium-connector-common; its test-jar
+             replaces the old debezium-core test-jar. -->
         <dependency>
             <groupId>io.debezium</groupId>
-            <artifactId>debezium-core</artifactId>
+            <artifactId>debezium-connector-common</artifactId>
             <version>${debezium.version}</version>
             <type>test-jar</type>
             <scope>test</scope>

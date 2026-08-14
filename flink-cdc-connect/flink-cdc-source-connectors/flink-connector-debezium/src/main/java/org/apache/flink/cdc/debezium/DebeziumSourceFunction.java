@@ -393,7 +393,8 @@ public class DebeziumSourceFunction<T> extends RichSourceFunction<T>
         // see
         // https://stackoverflow.com/questions/57147584/debezium-error-schema-isnt-know-to-this-connector
         // and https://debezium.io/blog/2018/03/16/note-on-database-history-topic-configuration/
-        properties.setProperty("database.history", determineDatabase().getCanonicalName());
+        // Debezium 3.x: 'database.history' was renamed to 'schema.history.internal'
+        properties.setProperty("schema.history.internal", determineDatabase().getCanonicalName());
 
         // we have to filter out the heartbeat events, otherwise the deserializer will fail
         String dbzHeartbeatPrefix =

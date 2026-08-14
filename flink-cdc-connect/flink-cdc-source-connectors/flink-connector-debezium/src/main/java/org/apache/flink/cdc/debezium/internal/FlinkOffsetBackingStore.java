@@ -19,7 +19,7 @@ package org.apache.flink.cdc.debezium.internal;
 
 import org.apache.flink.cdc.debezium.DebeziumSourceFunction;
 
-import io.debezium.embedded.EmbeddedEngine;
+import io.debezium.embedded.EmbeddedEngineConfig;
 import io.debezium.engine.DebeziumEngine;
 import org.apache.kafka.common.utils.ThreadUtils;
 import org.apache.kafka.connect.errors.ConnectException;
@@ -36,8 +36,10 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -87,7 +89,7 @@ public class FlinkOffsetBackingStore implements OffsetBackingStore {
             throw new RuntimeException(e);
         }
 
-        String engineName = (String) conf.get(EmbeddedEngine.ENGINE_NAME.name());
+        String engineName = (String) conf.get(EmbeddedEngineConfig.ENGINE_NAME.name());
         Converter keyConverter = new JsonConverter();
         Converter valueConverter = new JsonConverter();
         keyConverter.configure(config.originals(), true);
@@ -174,6 +176,13 @@ public class FlinkOffsetBackingStore implements OffsetBackingStore {
             }
             executor = null;
         }
+    }
+
+    // Kafka Connect 4.x: new API used by the Connect REST layer to enumerate partitions of a
+    // connector; the embedded engine does not rely on it, so an empty set is sufficient.
+    @Override
+    public Set<Map<String, Object>> connectorPartitions(String connectorName) {
+        return Collections.emptySet();
     }
 
     @Override

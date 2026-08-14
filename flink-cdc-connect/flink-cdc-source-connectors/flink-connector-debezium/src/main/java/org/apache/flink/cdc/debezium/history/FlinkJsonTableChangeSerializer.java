@@ -127,7 +127,8 @@ public class FlinkJsonTableChangeSerializer implements TableChanges.TableChanges
             } else if (change.getType() == TableChangeType.ALTER) {
                 tableChanges.alter(change.getTable());
             } else if (change.getType() == TableChangeType.DROP) {
-                tableChanges.drop(change.getTable());
+                // Debezium 3.x: TableChanges.drop takes the TableId instead of the Table
+                tableChanges.drop(change.getId());
             }
         }
 
