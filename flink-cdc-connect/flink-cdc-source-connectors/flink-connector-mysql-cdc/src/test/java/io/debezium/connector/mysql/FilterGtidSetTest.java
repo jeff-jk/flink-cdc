@@ -39,10 +39,10 @@ class FilterGtidSetTest {
                 createSourceWithConfig(GtidNewChannelPosition.LATEST, null);
 
         MySqlOffsetContext offsetContext = createOffsetContext("aaa-111:5000-8000");
-        GtidSet availableServerGtidSet = new GtidSet("aaa-111:1-10000,bbb-222:1-3000");
-        GtidSet purgedServerGtid = new GtidSet("");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaa-111:1-10000,bbb-222:1-3000");
+        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
-        GtidSet result =
+        MySqlGtidSet result =
                 source.filterGtidSet(offsetContext, availableServerGtidSet, purgedServerGtid);
 
         assertThat(result.toString()).contains("aaa-111:1-8000");
@@ -56,11 +56,11 @@ class FilterGtidSetTest {
                 createSourceWithConfig(GtidNewChannelPosition.LATEST, excludeCcc);
 
         MySqlOffsetContext offsetContext = createOffsetContext("aaa-111:5000-8000,bbb-222:1-2000");
-        GtidSet availableServerGtidSet =
-                new GtidSet("aaa-111:1-10000,bbb-222:1-3000,ccc-333:1-5000");
-        GtidSet purgedServerGtid = new GtidSet("");
+        MySqlGtidSet availableServerGtidSet =
+                new MySqlGtidSet("aaa-111:1-10000,bbb-222:1-3000,ccc-333:1-5000");
+        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
-        GtidSet result =
+        MySqlGtidSet result =
                 source.filterGtidSet(offsetContext, availableServerGtidSet, purgedServerGtid);
 
         assertThat(result.toString()).contains("aaa-111:1-8000");
@@ -74,10 +74,10 @@ class FilterGtidSetTest {
                 createSourceWithConfig(GtidNewChannelPosition.EARLIEST, null);
 
         MySqlOffsetContext offsetContext = createOffsetContext("aaa-111:5000-8000");
-        GtidSet availableServerGtidSet = new GtidSet("aaa-111:1-10000,bbb-222:1-3000");
-        GtidSet purgedServerGtid = new GtidSet("");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaa-111:1-10000,bbb-222:1-3000");
+        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
-        GtidSet result =
+        MySqlGtidSet result =
                 source.filterGtidSet(offsetContext, availableServerGtidSet, purgedServerGtid);
 
         assertThat(result.toString()).contains("aaa-111:1-8000");
@@ -90,10 +90,10 @@ class FilterGtidSetTest {
                 createSourceWithConfig(GtidNewChannelPosition.LATEST, null);
 
         MySqlOffsetContext offsetContext = createOffsetContext(null);
-        GtidSet availableServerGtidSet = new GtidSet("aaa-111:1-10000");
-        GtidSet purgedServerGtid = new GtidSet("");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaa-111:1-10000");
+        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
-        GtidSet result =
+        MySqlGtidSet result =
                 source.filterGtidSet(offsetContext, availableServerGtidSet, purgedServerGtid);
 
         assertThat(result).isNull();

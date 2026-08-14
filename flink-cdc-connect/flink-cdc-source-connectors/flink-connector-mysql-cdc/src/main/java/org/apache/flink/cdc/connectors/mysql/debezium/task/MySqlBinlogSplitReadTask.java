@@ -25,17 +25,20 @@ import org.apache.flink.cdc.connectors.mysql.source.offset.BinlogOffset;
 import org.apache.flink.cdc.connectors.mysql.source.split.MySqlBinlogSplit;
 import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
 
+import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.event.Event;
 import io.debezium.DebeziumException;
-import io.debezium.connector.mysql.MySqlConnection;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlOffsetContext;
 import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSource;
+import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSourceMetrics;
 import io.debezium.connector.mysql.MySqlTaskContext;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.relational.TableId;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -66,10 +69,23 @@ public class MySqlBinlogSplitReadTask extends MySqlStreamingChangeEventSource {
             ErrorHandler errorHandler,
             Clock clock,
             MySqlTaskContext taskContext,
+            MySqlDatabaseSchema schema,
             MySqlStreamingChangeEventSourceMetrics metrics,
+            SnapshotterService snapshotterService,
+            BinaryLogClient binaryLogClient,
             MySqlBinlogSplit binlogSplit,
             Predicate<Event> eventFilter) {
-        super(connectorConfig, connection, dispatcher, errorHandler, clock, taskContext, metrics);
+        super(
+                connectorConfig,
+                connection,
+                dispatcher,
+                errorHandler,
+                clock,
+                taskContext,
+                schema,
+                metrics,
+                snapshotterService,
+                binaryLogClient);
         this.binlogSplit = binlogSplit;
         this.eventDispatcher = dispatcher;
         this.errorHandler = errorHandler;
@@ -84,16 +100,22 @@ public class MySqlBinlogSplitReadTask extends MySqlStreamingChangeEventSource {
             MySqlOffsetContext offsetContext)
             throws InterruptedException {
         this.context = context;
+        // Debezium 3.x initializes the effective offset context in init(); in vanilla Debezium the
+        // ChangeEventSourceCoordinator does this, but Flink drives the source itself.
+        init(offsetContext);
         super.execute(context, partition, offsetContext);
     }
 
     @Override
     protected void handleEvent(
-            MySqlPartition partition, MySqlOffsetContext offsetContext, Event event) {
+            MySqlPartition partition,
+            MySqlOffsetContext offsetContext,
+            ChangeEventSourceContext context,
+            Event event) {
         if (!eventFilter.test(event)) {
             return;
         }
-        super.handleEvent(partition, offsetContext, event);
+        super.handleEvent(partition, offsetContext, context, event);
         // check do we need to stop for read binlog for snapshot split.
         if (isBoundedRead()) {
             final BinlogOffset currentBinlogOffset =

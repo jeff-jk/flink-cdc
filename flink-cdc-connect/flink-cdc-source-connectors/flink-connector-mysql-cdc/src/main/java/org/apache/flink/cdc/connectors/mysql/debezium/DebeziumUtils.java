@@ -27,22 +27,31 @@ import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.event.EventData;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
 import com.github.shyiko.mysql.binlog.event.RotateEventData;
+import io.debezium.bean.StandardBeanNames;
 import io.debezium.config.Configuration;
-import io.debezium.connector.mysql.MySqlConnection;
+import io.debezium.connector.base.QueueProviderServiceProvider;
+import io.debezium.connector.binlog.jdbc.BinlogSystemVariables;
+import io.debezium.connector.common.DebeziumHeaderProducerProvider;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlDatabaseSchema;
-import io.debezium.connector.mysql.MySqlSystemVariables;
-import io.debezium.connector.mysql.MySqlTopicSelector;
-import io.debezium.connector.mysql.MySqlValueConverters;
+import io.debezium.connector.mysql.MySqlTaskContext;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
+import io.debezium.connector.mysql.jdbc.MySqlConnectionConfiguration;
+import io.debezium.connector.mysql.jdbc.MySqlValueConverters;
 import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.jdbc.JdbcConnection;
-import io.debezium.jdbc.JdbcValueConverters;
-import io.debezium.jdbc.TemporalPrecisionMode;
+import io.debezium.relational.CustomConverterRegistry;
 import io.debezium.relational.Selectors;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
-import io.debezium.schema.TopicSelector;
-import io.debezium.util.SchemaNameAdjuster;
+import io.debezium.converters.custom.CustomConverterServiceProvider;
+import io.debezium.processors.PostProcessorRegistryServiceProvider;
+import io.debezium.schema.SchemaNameAdjuster;
+import io.debezium.service.spi.ServiceRegistry;
+import io.debezium.snapshot.SnapshotLockProvider;
+import io.debezium.snapshot.SnapshotQueryProvider;
+import io.debezium.snapshot.SnapshotterServiceProvider;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -89,31 +98,70 @@ public class DebeziumUtils {
     public static MySqlConnection createMySqlConnection(
             Configuration dbzConfiguration, Properties jdbcProperties) {
         return new MySqlConnection(
-                new MySqlConnection.MySqlConnectionConfiguration(dbzConfiguration, jdbcProperties));
+                new MySqlConnectionConfiguration(dbzConfiguration, jdbcProperties));
     }
 
     /** Creates a new {@link BinaryLogClient} for consuming mysql binlog. */
     public static BinaryLogClient createBinaryClient(Configuration dbzConfiguration) {
         final MySqlConnectorConfig connectorConfig = new MySqlConnectorConfig(dbzConfiguration);
         return new BinaryLogClient(
-                connectorConfig.hostname(),
-                connectorConfig.port(),
-                connectorConfig.username(),
-                connectorConfig.password());
+                connectorConfig.getHostName(),
+                connectorConfig.getPort(),
+                connectorConfig.getUserName(),
+                connectorConfig.getPassword());
+    }
+
+    /**
+     * Registers the Debezium service providers on the config's {@link ServiceRegistry}, mirroring
+     * what {@code BaseSourceTask#registerServiceProviders} does for the Kafka Connect runtime.
+     * Debezium 3.x resolves the Snapshotter, CustomConverterRegistry, DebeziumHeaderProducer, etc.
+     * through this registry, and Flink does not go through {@code BaseSourceTask}.
+     */
+    public static void registerServiceProviders(MySqlConnectorConfig config) {
+        config.getBeanRegistry().add(StandardBeanNames.CONFIGURATION, config.getConfig());
+        config.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, config);
+        ServiceRegistry registry = config.getServiceRegistry();
+        registry.registerServiceProvider(new PostProcessorRegistryServiceProvider());
+        registry.registerServiceProvider(new SnapshotLockProvider());
+        registry.registerServiceProvider(new SnapshotQueryProvider());
+        registry.registerServiceProvider(new SnapshotterServiceProvider());
+        registry.registerServiceProvider(new DebeziumHeaderProducerProvider());
+        registry.registerServiceProvider(new CustomConverterServiceProvider());
+        registry.registerServiceProvider(new QueueProviderServiceProvider());
     }
 
     /** Creates a new {@link MySqlDatabaseSchema} to monitor the latest MySql database schemas. */
     public static MySqlDatabaseSchema createMySqlDatabaseSchema(
             MySqlConnectorConfig dbzMySqlConfig, boolean isTableIdCaseSensitive) {
-        TopicSelector<TableId> topicSelector = MySqlTopicSelector.defaultSelector(dbzMySqlConfig);
-        SchemaNameAdjuster schemaNameAdjuster = SchemaNameAdjuster.create();
+        return createMySqlDatabaseSchema(
+                dbzMySqlConfig,
+                isTableIdCaseSensitive,
+                new MySqlTaskContext(dbzMySqlConfig.getConfig(), dbzMySqlConfig));
+    }
+
+    /**
+     * Creates a new {@link MySqlDatabaseSchema}. Since Debezium 3.x the schema needs the {@code
+     * CdcSourceTaskContext} (for metric tags / logging context) and the {@code
+     * CustomConverterRegistry} resolved from the connector's service registry.
+     */
+    public static MySqlDatabaseSchema createMySqlDatabaseSchema(
+            MySqlConnectorConfig dbzMySqlConfig,
+            boolean isTableIdCaseSensitive,
+            MySqlTaskContext taskContext) {
+        TopicNamingStrategy<TableId> topicNamingStrategy =
+                dbzMySqlConfig.getTopicNamingStrategy(MySqlConnectorConfig.TOPIC_NAMING_STRATEGY);
+        SchemaNameAdjuster schemaNameAdjuster = dbzMySqlConfig.schemaNameAdjuster();
         MySqlValueConverters valueConverters = getValueConverters(dbzMySqlConfig);
+        CustomConverterRegistry converterRegistry =
+                dbzMySqlConfig.getServiceRegistry().tryGetService(CustomConverterRegistry.class);
         return new MySqlDatabaseSchema(
                 dbzMySqlConfig,
                 valueConverters,
-                topicSelector,
+                topicNamingStrategy,
                 schemaNameAdjuster,
-                isTableIdCaseSensitive);
+                isTableIdCaseSensitive,
+                converterRegistry,
+                taskContext);
     }
 
     /** Fetch current binlog offsets in MySql Server. */
@@ -164,28 +212,18 @@ public class DebeziumUtils {
 
     // --------------------------------------------------------------------------------------------
 
-    private static MySqlValueConverters getValueConverters(MySqlConnectorConfig dbzMySqlConfig) {
-        TemporalPrecisionMode timePrecisionMode = dbzMySqlConfig.getTemporalPrecisionMode();
-        JdbcValueConverters.DecimalMode decimalMode = dbzMySqlConfig.getDecimalMode();
-        String bigIntUnsignedHandlingModeStr =
-                dbzMySqlConfig
-                        .getConfig()
-                        .getString(MySqlConnectorConfig.BIGINT_UNSIGNED_HANDLING_MODE);
-        MySqlConnectorConfig.BigIntUnsignedHandlingMode bigIntUnsignedHandlingMode =
-                MySqlConnectorConfig.BigIntUnsignedHandlingMode.parse(
-                        bigIntUnsignedHandlingModeStr);
-        JdbcValueConverters.BigIntUnsignedMode bigIntUnsignedMode =
-                bigIntUnsignedHandlingMode.asBigIntUnsignedMode();
-
-        boolean timeAdjusterEnabled =
-                dbzMySqlConfig.getConfig().getBoolean(MySqlConnectorConfig.ENABLE_TIME_ADJUSTER);
+    /** Mirrors {@code MySqlConnectorTask#getValueConverters} of Debezium 3.6. */
+    public static MySqlValueConverters getValueConverters(MySqlConnectorConfig dbzMySqlConfig) {
         return new MySqlValueConverters(
-                decimalMode,
-                timePrecisionMode,
-                bigIntUnsignedMode,
+                dbzMySqlConfig.getDecimalMode(),
+                dbzMySqlConfig.getTemporalPrecisionMode(),
+                dbzMySqlConfig.getBigIntUnsignedHandlingMode().asBigIntUnsignedMode(),
                 dbzMySqlConfig.binaryHandlingMode(),
-                timeAdjusterEnabled ? MySqlValueConverters::adjustTemporal : x -> x,
-                MySqlValueConverters::defaultParsingErrorHandler);
+                dbzMySqlConfig.isTimeAdjustedEnabled()
+                        ? MySqlValueConverters::adjustTemporal
+                        : x -> x,
+                dbzMySqlConfig.getEventConvertingFailureHandlingMode(),
+                dbzMySqlConfig.getServiceRegistry());
     }
 
     public static List<TableId> discoverCapturedTables(
@@ -212,7 +250,7 @@ public class DebeziumUtils {
         return !"0"
                 .equals(
                         readMySqlSystemVariables(connection)
-                                .get(MySqlSystemVariables.LOWER_CASE_TABLE_NAMES));
+                                .get(BinlogSystemVariables.LOWER_CASE_TABLE_NAMES));
     }
 
     public static Map<String, String> readMySqlSystemVariables(JdbcConnection connection) {
@@ -244,7 +282,7 @@ public class DebeziumUtils {
 
     public static BinlogOffset findBinlogOffset(
             long targetMs, MySqlConnection connection, MySqlSourceConfig mySqlSourceConfig) {
-        MySqlConnection.MySqlConnectionConfiguration config = connection.connectionConfig();
+        MySqlConnectionConfiguration config = connection.connectionConfig();
         BinaryLogClient client =
                 new BinaryLogClient(
                         config.hostname(), config.port(), config.username(), config.password());

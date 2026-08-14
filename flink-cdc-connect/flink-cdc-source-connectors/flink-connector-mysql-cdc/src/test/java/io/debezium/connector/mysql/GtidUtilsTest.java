@@ -37,10 +37,10 @@ class GtidUtilsTest {
     @MethodSource("gtidSetsProvider")
     void testFixingRestoredGtidSet(
             String description, String serverStr, String restoredStr, String expectedStr) {
-        GtidSet serverGtidSet = new GtidSet(serverStr);
-        GtidSet restoredGtidSet = new GtidSet(restoredStr);
+        MySqlGtidSet serverGtidSet = new MySqlGtidSet(serverStr);
+        MySqlGtidSet restoredGtidSet = new MySqlGtidSet(restoredStr);
 
-        GtidSet result = fixRestoredGtidSet(serverGtidSet, restoredGtidSet);
+        MySqlGtidSet result = fixRestoredGtidSet(serverGtidSet, restoredGtidSet);
 
         assertThat(result).hasToString(expectedStr);
     }
@@ -93,27 +93,27 @@ class GtidUtilsTest {
             String serverGtidStr,
             String checkpointGtidStr,
             String expectedMergedStr) {
-        GtidSet serverGtidSet = new GtidSet(serverGtidStr);
-        GtidSet checkpointGtidSet = new GtidSet(checkpointGtidStr);
+        MySqlGtidSet serverGtidSet = new MySqlGtidSet(serverGtidStr);
+        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet(checkpointGtidStr);
 
-        GtidSet mergedGtidSet =
-                computeLatestModeGtidSet(serverGtidSet, new GtidSet(""), checkpointGtidSet, null);
+        MySqlGtidSet mergedGtidSet =
+                computeLatestModeGtidSet(serverGtidSet, new MySqlGtidSet(""), checkpointGtidSet, null);
 
         assertThat(mergedGtidSet).hasToString(expectedMergedStr);
 
         // Verify MySQL would not replay pre-checkpoint transactions
-        GtidSet transactionsToSend = serverGtidSet.subtract(mergedGtidSet);
-        for (GtidSet.UUIDSet uuidSet : checkpointGtidSet.getUUIDSets()) {
+        MySqlGtidSet transactionsToSend = serverGtidSet.subtract(mergedGtidSet);
+        for (MySqlGtidSet.UUIDSet uuidSet : checkpointGtidSet.getUUIDSets()) {
             String uuid = uuidSet.getUUID();
             long earliestCheckpointTx =
                     uuidSet.getIntervals().stream()
-                            .mapToLong(GtidSet.Interval::getStart)
+                            .mapToLong(MySqlGtidSet.Interval::getStart)
                             .min()
                             .orElse(1);
             if (earliestCheckpointTx > 1) {
-                GtidSet.UUIDSet toSendUuidSet = transactionsToSend.forServerWithId(uuid);
+                MySqlGtidSet.UUIDSet toSendUuidSet = transactionsToSend.forServerWithId(uuid);
                 if (toSendUuidSet != null) {
-                    for (GtidSet.Interval interval : toSendUuidSet.getIntervals()) {
+                    for (MySqlGtidSet.Interval interval : toSendUuidSet.getIntervals()) {
                         assertThat(interval.getStart())
                                 .as(
                                         "Should not replay pre-checkpoint transactions for UUID %s",
@@ -156,30 +156,30 @@ class GtidUtilsTest {
 
     @Test
     void testMergingGtidSets() {
-        GtidSet base = new GtidSet("A:1-100");
-        GtidSet toMerge = new GtidSet("A:1-10");
+        MySqlGtidSet base = new MySqlGtidSet("A:1-100");
+        MySqlGtidSet toMerge = new MySqlGtidSet("A:1-10");
         assertThat(mergeGtidSetInto(base, toMerge)).hasToString("A:1-100");
 
-        base = new GtidSet("A:1-100");
-        toMerge = new GtidSet("C:1-10");
+        base = new MySqlGtidSet("A:1-100");
+        toMerge = new MySqlGtidSet("C:1-10");
         assertThat(mergeGtidSetInto(base, toMerge)).hasToString("A:1-100,C:1-10");
-        base = new GtidSet("A:1-100,B:1-100");
-        toMerge = new GtidSet("A:1-10,C:1-10");
+        base = new MySqlGtidSet("A:1-100,B:1-100");
+        toMerge = new MySqlGtidSet("A:1-10,C:1-10");
         assertThat(mergeGtidSetInto(base, toMerge)).hasToString("A:1-100,B:1-100,C:1-10");
     }
 
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} with {@code gtidSourceFilter}. */
     @Test
     void testLatestModeGtidMergeWithSourceFilter() {
-        GtidSet availableServerGtidSet =
-                new GtidSet("aaa-111:1-10000,bbb-222:1-3000,ccc-333:1-5000");
-        GtidSet checkpointGtidSet = new GtidSet("aaa-111:5000-8000,bbb-222:1-2000");
+        MySqlGtidSet availableServerGtidSet =
+                new MySqlGtidSet("aaa-111:1-10000,bbb-222:1-3000,ccc-333:1-5000");
+        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaa-111:5000-8000,bbb-222:1-2000");
         Predicate<String> gtidSourceFilter = uuid -> !uuid.equals("ccc-333");
 
-        GtidSet mergedGtidSet =
+        MySqlGtidSet mergedGtidSet =
                 computeLatestModeGtidSet(
                         availableServerGtidSet,
-                        new GtidSet(""),
+                        new MySqlGtidSet(""),
                         checkpointGtidSet,
                         gtidSourceFilter);
 
@@ -191,11 +191,11 @@ class GtidUtilsTest {
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} with purged GTID. */
     @Test
     void testLatestModeGtidMergeWithPurgedGtid() {
-        GtidSet availableServerGtidSet = new GtidSet("aaa-111:50-10000,bbb-222:1-3000");
-        GtidSet purgedServerGtid = new GtidSet("aaa-111:1-49");
-        GtidSet checkpointGtidSet = new GtidSet("aaa-111:5000-8000");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaa-111:50-10000,bbb-222:1-3000");
+        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("aaa-111:1-49");
+        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaa-111:5000-8000");
 
-        GtidSet mergedGtidSet =
+        MySqlGtidSet mergedGtidSet =
                 computeLatestModeGtidSet(
                         availableServerGtidSet, purgedServerGtid, checkpointGtidSet, null);
 
@@ -203,10 +203,10 @@ class GtidUtilsTest {
         assertThat(mergedGtidSet.toString()).contains("bbb-222:1-3000");
 
         // Verify no pre-checkpoint replay
-        GtidSet transactionsToSend = availableServerGtidSet.subtract(mergedGtidSet);
-        GtidSet.UUIDSet aaaToSend = transactionsToSend.forServerWithId("aaa-111");
+        MySqlGtidSet transactionsToSend = availableServerGtidSet.subtract(mergedGtidSet);
+        MySqlGtidSet.UUIDSet aaaToSend = transactionsToSend.forServerWithId("aaa-111");
         if (aaaToSend != null) {
-            for (GtidSet.Interval interval : aaaToSend.getIntervals()) {
+            for (MySqlGtidSet.Interval interval : aaaToSend.getIntervals()) {
                 assertThat(interval.getStart())
                         .as("Should not request pre-checkpoint transactions")
                         .isGreaterThanOrEqualTo(8001);
@@ -217,11 +217,11 @@ class GtidUtilsTest {
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} with a completely purged UUID. */
     @Test
     void testLatestModeGtidMergeWithFullyPurgedChannel() {
-        GtidSet availableServerGtidSet = new GtidSet("bbb-222:1-3000");
-        GtidSet purgedServerGtid = new GtidSet("aaa-111:1-500");
-        GtidSet checkpointGtidSet = new GtidSet("aaa-111:200-400");
+        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("bbb-222:1-3000");
+        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("aaa-111:1-500");
+        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaa-111:200-400");
 
-        GtidSet mergedGtidSet =
+        MySqlGtidSet mergedGtidSet =
                 computeLatestModeGtidSet(
                         availableServerGtidSet, purgedServerGtid, checkpointGtidSet, null);
 

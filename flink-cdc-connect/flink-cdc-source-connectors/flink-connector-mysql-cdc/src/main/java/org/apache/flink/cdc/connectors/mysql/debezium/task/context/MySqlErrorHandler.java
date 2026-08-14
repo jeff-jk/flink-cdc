@@ -24,7 +24,6 @@ import io.debezium.DebeziumException;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.mysql.MySqlConnector;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
-import io.debezium.connector.mysql.MySqlTaskContext;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.relational.TableId;
 import org.apache.commons.lang3.exception.ExceptionUtils;
@@ -46,15 +45,15 @@ public class MySqlErrorHandler extends ErrorHandler {
             Pattern.compile(
                     "Encountered change event for table (.+)\\.(.+) whose schema isn't known to this connector");
 
-    private final MySqlTaskContext context;
+    private final MySqlTaskContextImpl context;
     private final MySqlSourceConfig sourceConfig;
 
     public MySqlErrorHandler(
             MySqlConnectorConfig mySqlConnectorConfig,
             ChangeEventQueue<?> queue,
-            MySqlTaskContext context,
+            MySqlTaskContextImpl context,
             MySqlSourceConfig sourceConfig) {
-        super(MySqlConnector.class, mySqlConnectorConfig, queue);
+        super(MySqlConnector.class, mySqlConnectorConfig, queue, null);
         this.context = context;
         this.sourceConfig = sourceConfig;
     }

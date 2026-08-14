@@ -164,7 +164,7 @@ public class MySqlConnection extends BinlogConnectorConnection {
     }
 
     @Override
-    public GtidSet knownGtidSet() {
+    public MySqlGtidSet knownGtidSet() {
         try {
             return queryAndMap(
                     binaryLogStatusStatement(),
@@ -181,7 +181,7 @@ public class MySqlConnection extends BinlogConnectorConnection {
     }
 
     @Override
-    public GtidSet subtractGtidSet(GtidSet set1, GtidSet set2) {
+    public MySqlGtidSet subtractGtidSet(GtidSet set1, GtidSet set2) {
         try {
             return prepareQueryAndMap(
                     "SELECT GTID_SUBTRACT(?, ?)",
@@ -201,7 +201,7 @@ public class MySqlConnection extends BinlogConnectorConnection {
     }
 
     @Override
-    public GtidSet purgedGtidSet() {
+    public MySqlGtidSet purgedGtidSet() {
         try {
             return queryAndMap(
                     "SELECT @@global.gtid_purged",
@@ -219,7 +219,7 @@ public class MySqlConnection extends BinlogConnectorConnection {
     }
 
     @Override
-    public GtidSet filterGtidSet(
+    public MySqlGtidSet filterGtidSet(
             Predicate<String> gtidSourceFilter,
             String offsetGtids,
             GtidSet availableServerGtidSet,
@@ -239,7 +239,7 @@ public class MySqlConnection extends BinlogConnectorConnection {
      *     server's latest position (the removed {@code gtid.new.channel.position=latest}) rather
      *     than from the earliest available one.
      */
-    public static GtidSet filterGtidSet(
+    public static MySqlGtidSet filterGtidSet(
             Predicate<String> gtidSourceFilter,
             String offsetGtids,
             GtidSet availableServerGtidSet,
