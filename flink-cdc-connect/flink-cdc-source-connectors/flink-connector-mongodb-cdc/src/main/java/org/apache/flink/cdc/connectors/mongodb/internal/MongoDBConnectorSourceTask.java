@@ -121,11 +121,6 @@ public class MongoDBConnectorSourceTask extends SourceTask {
     }
 
     @Override
-    public void commitRecord(SourceRecord record) throws InterruptedException {
-        target.commitRecord(record);
-    }
-
-    @Override
     public void commitRecord(SourceRecord record, RecordMetadata metadata)
             throws InterruptedException {
         target.commitRecord(record, metadata);

@@ -44,26 +44,38 @@ public class ColumnDefinitionParserListener extends BaseParserListener {
     public void enterColumn_definition(PlSqlParser.Column_definitionContext ctx) {
         resolveColumnDataType(ctx);
         if (ctx.DEFAULT() != null) {
-            columnEditor.defaultValueExpression(ctx.column_default_value().getText());
+            columnEditor.defaultValueExpression(ctx.expression().getText());
         }
         super.enterColumn_definition(ctx);
     }
 
+    /**
+     * Debezium 3.x rewrote the Oracle PL/SQL grammar: the {@code primary_key_clause} rule is gone and
+     * an inline {@code PRIMARY KEY} now surfaces as an {@code inline_constraint} whose parent is the
+     * {@code column_definition}. This is the same detection upstream's
+     * {@code CreateTableParserListener#exitInline_constraint} uses in 3.6.1; the action taken is the
+     * one this class previously performed in {@code enterPrimary_key_clause}.
+     *
+     * <p>NOT covered by any test in this module (all tests here are container ITs) — needs review.
+     */
     @Override
-    public void enterPrimary_key_clause(PlSqlParser.Primary_key_clauseContext ctx) {
+    public void exitInline_constraint(PlSqlParser.Inline_constraintContext ctx) {
         // this rule will be parsed only if no primary key is set in a table
         // otherwise the statement can't be executed due to multiple primary key error
-        columnEditor.optional(false);
-        tableEditor.addColumn(columnEditor.create());
-        tableEditor.setPrimaryKeyNames(columnEditor.name());
-        super.enterPrimary_key_clause(ctx);
+        if (ctx.PRIMARY() != null
+                && ctx.getParent() instanceof PlSqlParser.Column_definitionContext) {
+            columnEditor.optional(false);
+            tableEditor.addColumn(columnEditor.create());
+            tableEditor.setPrimaryKeyNames(columnEditor.name());
+        }
+        super.exitInline_constraint(ctx);
     }
 
     @Override
     public void enterModify_col_properties(PlSqlParser.Modify_col_propertiesContext ctx) {
         resolveColumnDataType(ctx);
         if (ctx.DEFAULT() != null) {
-            columnEditor.defaultValueExpression(ctx.column_default_value().getText());
+            columnEditor.defaultValueExpression(ctx.expression().getText());
         }
         super.enterModify_col_properties(ctx);
     }

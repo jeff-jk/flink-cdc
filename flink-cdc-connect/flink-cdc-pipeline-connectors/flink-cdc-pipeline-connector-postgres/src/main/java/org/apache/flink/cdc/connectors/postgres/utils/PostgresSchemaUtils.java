@@ -26,12 +26,13 @@ import org.apache.flink.cdc.connectors.postgres.source.config.PostgresSourceConf
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.PostgresObjectUtils;
 import io.debezium.connector.postgresql.PostgresSchema;
-import io.debezium.connector.postgresql.PostgresTopicSelector;
+import io.debezium.connector.postgresql.PostgresTaskContext;
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Table;
-import io.debezium.schema.TopicSelector;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -155,16 +156,23 @@ public class PostgresSchemaUtils {
             PostgresConnection jdbc) {
         try {
             // fetch table schemas
-            TopicSelector<io.debezium.relational.TableId> topicSelector =
-                    PostgresTopicSelector.create(sourceConfig.getDbzConnectorConfig());
+            PostgresConnectorConfig dbzConfig = sourceConfig.getDbzConnectorConfig();
+            // Debezium 3.x resolves the Snapshotter / DebeziumHeaderProducer / CustomConverter
+            // services through the connector config's ServiceRegistry + BeanRegistry, which
+            // BaseSourceTask normally populates. Flink bypasses BaseSourceTask, so mirror it here.
+            PostgresObjectUtils.registerServiceProviders(dbzConfig);
+            // Debezium 3.x replaced TopicSelector with the TopicNamingStrategy SPI.
+            TopicNamingStrategy<io.debezium.relational.TableId> topicNamingStrategy =
+                    dbzConfig.getTopicNamingStrategy(CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
+            PostgresTaskContext taskContext = PostgresObjectUtils.newTaskContext(dbzConfig);
             PostgresConnection.PostgresValueConverterBuilder valueConverterBuilder =
-                    newPostgresValueConverterBuilder(sourceConfig.getDbzConnectorConfig());
+                    newPostgresValueConverterBuilder(dbzConfig);
             PostgresSchema postgresSchema =
                     PostgresObjectUtils.newSchema(
                             jdbc,
-                            sourceConfig.getDbzConnectorConfig(),
-                            jdbc.getTypeRegistry(),
-                            topicSelector,
+                            dbzConfig,
+                            taskContext,
+                            topicNamingStrategy,
                             valueConverterBuilder.build(jdbc.getTypeRegistry()));
             Table tableSchema = postgresSchema.tableFor(tableId);
             return toSchema(

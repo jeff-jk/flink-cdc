@@ -27,6 +27,23 @@ limitations under the License.
 
     <artifactId>flink-sql-connector-oracle-cdc</artifactId>
 
+    <dependencyManagement>
+        <dependencies>
+            <!--
+                geotools' gt-main (pulled in transitively via flink-connector-oracle-cdc)
+                depends on javax.xml.bind:jaxb-api 2.3.0-b161121.1438, which only exists in
+                the http-only (therefore maven-blocked) java.net repositories. Pin the
+                equivalent release published on Maven Central so resolution succeeds.
+                Mirrors the same pin in flink-connector-oracle-cdc/pom.xml.
+            -->
+            <dependency>
+                <groupId>javax.xml.bind</groupId>
+                <artifactId>jaxb-api</artifactId>
+                <version>2.3.1</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
     <dependencies>
         <dependency>
             <groupId>org.apache.flink</groupId>
@@ -54,7 +71,18 @@ limitations under the License.
                                 <includes>
                                     <include>io.debezium:debezium-api</include>
                                     <include>io.debezium:debezium-embedded</include>
-                                    <include>io.debezium:debezium-core</include>
+                                    <!-- Debezium 3.x split debezium-core into several artifacts
+                                         (debezium-connector-common, debezium-util,
+                                         debezium-config, debezium-storage-*, ...). Including
+                                         "debezium-core" alone silently produced an uber jar
+                                         without any Debezium core classes. -->
+                                    <include>io.debezium:debezium-connector-common</include>
+                                    <include>io.debezium:debezium-config</include>
+                                    <include>io.debezium:debezium-util</include>
+                                    <include>io.debezium:debezium-connect-plugins</include>
+                                    <include>io.debezium:debezium-openlineage-api</include>
+                                    <include>io.debezium:debezium-storage-file</include>
+                                    <include>io.debezium:debezium-storage-kafka</include>
                                     <incldue>io.debezium:debezium-ddl-parser</incldue>
                                     <include>io.debezium:debezium-connector-oracle</include>
                                     <include>org.apache.flink:flink-connector-debezium</include>
