@@ -37,8 +37,6 @@ import org.apache.flink.util.Preconditions;
 import org.apache.flink.shaded.guava31.com.google.common.util.concurrent.ThreadFactoryBuilder;
 
 import io.debezium.connector.mysql.MySqlPartition;
-
-import static io.debezium.relational.RelationalDatabaseConnectorConfig.DATABASE_NAME;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
@@ -64,6 +62,8 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.stream.Collectors;
+
+import static io.debezium.relational.RelationalDatabaseConnectorConfig.DATABASE_NAME;
 
 /**
  * A {@link MySqlSplitAssigner} that splits tables into small chunk splits based on primary key

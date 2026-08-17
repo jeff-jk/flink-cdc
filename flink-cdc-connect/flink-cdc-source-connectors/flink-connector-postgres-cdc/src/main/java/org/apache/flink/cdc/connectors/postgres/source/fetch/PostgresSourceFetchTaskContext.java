@@ -208,7 +208,9 @@ public class PostgresSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
                     createReplicationConnection(
                             this.schema,
                             jdbcConnection,
-                            this.snapshotterService.getSnapshotter().shouldSnapshotData(false, false),
+                            this.snapshotterService
+                                    .getSnapshotter()
+                                    .shouldSnapshotData(false, false),
                             dbzConfig);
         }
 

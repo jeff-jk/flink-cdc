@@ -55,10 +55,8 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.Collector;
 import org.apache.flink.util.Preconditions;
 
-import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.connector.mysql.MySqlPartition;
-
-import static io.debezium.relational.RelationalDatabaseConnectorConfig.DATABASE_NAME;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.document.Array;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.TableId;
@@ -91,6 +89,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
 
+import static io.debezium.relational.RelationalDatabaseConnectorConfig.DATABASE_NAME;
 import static java.lang.String.format;
 import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.getBinlogPosition;
 import static org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils.getFetchTimestamp;

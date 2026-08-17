@@ -30,8 +30,8 @@ import static org.assertj.core.api.Assertions.assertThat;
  *
  * <p>Debezium 3.1 moved GTID filtering out of {@code MySqlStreamingChangeEventSource} and into
  * {@code MySqlConnection}, and dropped the {@code gtid.new.channel.position} enum; the previous
- * {@code GtidNewChannelPosition.LATEST/EARLIEST} arguments therefore map onto the boolean
- * {@code newChannelPositionLatest} flag of the static entry point. The assertions are unchanged.
+ * {@code GtidNewChannelPosition.LATEST/EARLIEST} arguments therefore map onto the boolean {@code
+ * newChannelPositionLatest} flag of the static entry point. The assertions are unchanged.
  */
 class FilterGtidSetTest {
 
@@ -40,7 +40,9 @@ class FilterGtidSetTest {
 
     @Test
     void testFilterGtidSetLatestModeFixesNonContiguousGtid() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000");
+        MySqlGtidSet availableServerGtidSet =
+                new MySqlGtidSet(
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000");
         MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
         MySqlGtidSet result =
@@ -59,7 +61,8 @@ class FilterGtidSetTest {
     void testFilterGtidSetLatestModeWithSourceFilter() {
         Predicate<String> excludeCcc = uuid -> !uuid.equals("cccccccc-3333-3333-3333-333333333333");
         MySqlGtidSet availableServerGtidSet =
-                new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000,cccccccc-3333-3333-3333-333333333333:1-5000");
+                new MySqlGtidSet(
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000,cccccccc-3333-3333-3333-333333333333:1-5000");
         MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
         MySqlGtidSet result =
@@ -77,7 +80,9 @@ class FilterGtidSetTest {
 
     @Test
     void testFilterGtidSetEarliestModeNotAffected() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000");
+        MySqlGtidSet availableServerGtidSet =
+                new MySqlGtidSet(
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000");
         MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
         MySqlGtidSet result =
@@ -94,7 +99,8 @@ class FilterGtidSetTest {
 
     @Test
     void testFilterGtidSetReturnsNullWhenNoGtid() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000");
+        MySqlGtidSet availableServerGtidSet =
+                new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000");
         MySqlGtidSet purgedServerGtid = new MySqlGtidSet("");
 
         MySqlGtidSet result =

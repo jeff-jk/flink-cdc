@@ -63,8 +63,7 @@ public class Db2Source {
             props.setProperty("database.dbname", checkNotNull(database));
             // Debezium 3.x: "database.server.name" was replaced by "topic.prefix".
             props.setProperty("topic.prefix", DB2_DATABASE_SERVER_NAME); // Hard-coded here
-            props.setProperty(
-                    "schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
+            props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
 
             if (tableList != null) {
                 props.setProperty("table.include.list", String.join(",", tableList));

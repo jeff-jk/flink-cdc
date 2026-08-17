@@ -54,7 +54,9 @@ public class BinlogOffsetTest {
         BinlogOffset offset3 = BinlogOffset.builder().setGtidSet(PART_OF_GTID_SET_1).build();
         BinlogOffset offset4 =
                 BinlogOffset.builder()
-                        .setGtidSet("abcdabcd-0000-0000-0000-00000000abcd:1-5") // Contains offset3's GTID set
+                        .setGtidSet(
+                                "abcdabcd-0000-0000-0000-00000000abcd:1-5") // Contains offset3's
+                        // GTID set
                         .build();
 
         // offset3 should be before offset4
@@ -69,7 +71,9 @@ public class BinlogOffsetTest {
                         .build();
         offset4 =
                 BinlogOffset.builder()
-                        .setGtidSet("abcdabcd-0000-0000-0000-00000000abcd:1-5") // Contains offset3's GTID set
+                        .setGtidSet(
+                                "abcdabcd-0000-0000-0000-00000000abcd:1-5") // Contains offset3's
+                        // GTID set
                         .setBinlogFilePosition("binlog.001", 23)
                         .build();
         assetCompareTo(offset3, offset4, -1);

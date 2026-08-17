@@ -77,7 +77,11 @@ class GtidUtilsTest {
                         "aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-50",
                         "aaaaaaaa-0000-0000-0000-00000000000a:45-80,bbbbbbbb-0000-0000-0000-00000000000b:30-60,cccccccc-0000-0000-0000-00000000000c:1-20",
                         "aaaaaaaa-0000-0000-0000-00000000000a:1-80,bbbbbbbb-0000-0000-0000-00000000000b:1-50,cccccccc-0000-0000-0000-00000000000c:1-20"),
-                Arguments.of("Restored starts after server ends", "aaaaaaaa-0000-0000-0000-00000000000a:1-100", "aaaaaaaa-0000-0000-0000-00000000000a:80-150", "aaaaaaaa-0000-0000-0000-00000000000a:1-100"),
+                Arguments.of(
+                        "Restored starts after server ends",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:80-150",
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100"),
                 Arguments.of(
                         "Complex overlapping intervals",
                         "aaaaaaaa-0000-0000-0000-00000000000a:1-20:30-50:60-80",
@@ -97,7 +101,8 @@ class GtidUtilsTest {
         MySqlGtidSet checkpointGtidSet = new MySqlGtidSet(checkpointGtidStr);
 
         MySqlGtidSet mergedGtidSet =
-                computeLatestModeGtidSet(serverGtidSet, new MySqlGtidSet(""), checkpointGtidSet, null);
+                computeLatestModeGtidSet(
+                        serverGtidSet, new MySqlGtidSet(""), checkpointGtidSet, null);
 
         assertThat(mergedGtidSet).hasToString(expectedMergedStr);
 
@@ -158,23 +163,36 @@ class GtidUtilsTest {
     void testMergingGtidSets() {
         MySqlGtidSet base = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-100");
         MySqlGtidSet toMerge = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-10");
-        assertThat(mergeGtidSetInto(base, toMerge)).hasToString("aaaaaaaa-0000-0000-0000-00000000000a:1-100");
+        assertThat(mergeGtidSetInto(base, toMerge))
+                .hasToString("aaaaaaaa-0000-0000-0000-00000000000a:1-100");
 
         base = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-100");
         toMerge = new MySqlGtidSet("cccccccc-0000-0000-0000-00000000000c:1-10");
-        assertThat(mergeGtidSetInto(base, toMerge)).hasToString("aaaaaaaa-0000-0000-0000-00000000000a:1-100,cccccccc-0000-0000-0000-00000000000c:1-10");
-        base = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-100");
-        toMerge = new MySqlGtidSet("aaaaaaaa-0000-0000-0000-00000000000a:1-10,cccccccc-0000-0000-0000-00000000000c:1-10");
-        assertThat(mergeGtidSetInto(base, toMerge)).hasToString("aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-100,cccccccc-0000-0000-0000-00000000000c:1-10");
+        assertThat(mergeGtidSetInto(base, toMerge))
+                .hasToString(
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100,cccccccc-0000-0000-0000-00000000000c:1-10");
+        base =
+                new MySqlGtidSet(
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-100");
+        toMerge =
+                new MySqlGtidSet(
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-10,cccccccc-0000-0000-0000-00000000000c:1-10");
+        assertThat(mergeGtidSetInto(base, toMerge))
+                .hasToString(
+                        "aaaaaaaa-0000-0000-0000-00000000000a:1-100,bbbbbbbb-0000-0000-0000-00000000000b:1-100,cccccccc-0000-0000-0000-00000000000c:1-10");
     }
 
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} with {@code gtidSourceFilter}. */
     @Test
     void testLatestModeGtidMergeWithSourceFilter() {
         MySqlGtidSet availableServerGtidSet =
-                new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000,cccccccc-3333-3333-3333-333333333333:1-5000");
-        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:5000-8000,bbbbbbbb-2222-2222-2222-222222222222:1-2000");
-        Predicate<String> gtidSourceFilter = uuid -> !uuid.equals("cccccccc-3333-3333-3333-333333333333");
+                new MySqlGtidSet(
+                        "aaaaaaaa-1111-1111-1111-111111111111:1-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000,cccccccc-3333-3333-3333-333333333333:1-5000");
+        MySqlGtidSet checkpointGtidSet =
+                new MySqlGtidSet(
+                        "aaaaaaaa-1111-1111-1111-111111111111:5000-8000,bbbbbbbb-2222-2222-2222-222222222222:1-2000");
+        Predicate<String> gtidSourceFilter =
+                uuid -> !uuid.equals("cccccccc-3333-3333-3333-333333333333");
 
         MySqlGtidSet mergedGtidSet =
                 computeLatestModeGtidSet(
@@ -183,28 +201,37 @@ class GtidUtilsTest {
                         checkpointGtidSet,
                         gtidSourceFilter);
 
-        assertThat(mergedGtidSet.toString()).contains("aaaaaaaa-1111-1111-1111-111111111111:1-8000");
-        assertThat(mergedGtidSet.toString()).contains("bbbbbbbb-2222-2222-2222-222222222222:1-2000");
+        assertThat(mergedGtidSet.toString())
+                .contains("aaaaaaaa-1111-1111-1111-111111111111:1-8000");
+        assertThat(mergedGtidSet.toString())
+                .contains("bbbbbbbb-2222-2222-2222-222222222222:1-2000");
         assertThat(mergedGtidSet.toString()).doesNotContain("cccccccc-3333-3333-3333-333333333333");
     }
 
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} with purged GTID. */
     @Test
     void testLatestModeGtidMergeWithPurgedGtid() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:50-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000");
-        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-49");
-        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:5000-8000");
+        MySqlGtidSet availableServerGtidSet =
+                new MySqlGtidSet(
+                        "aaaaaaaa-1111-1111-1111-111111111111:50-10000,bbbbbbbb-2222-2222-2222-222222222222:1-3000");
+        MySqlGtidSet purgedServerGtid =
+                new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-49");
+        MySqlGtidSet checkpointGtidSet =
+                new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:5000-8000");
 
         MySqlGtidSet mergedGtidSet =
                 computeLatestModeGtidSet(
                         availableServerGtidSet, purgedServerGtid, checkpointGtidSet, null);
 
-        assertThat(mergedGtidSet.toString()).contains("aaaaaaaa-1111-1111-1111-111111111111:50-8000");
-        assertThat(mergedGtidSet.toString()).contains("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
+        assertThat(mergedGtidSet.toString())
+                .contains("aaaaaaaa-1111-1111-1111-111111111111:50-8000");
+        assertThat(mergedGtidSet.toString())
+                .contains("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
 
         // Verify no pre-checkpoint replay
         MySqlGtidSet transactionsToSend = availableServerGtidSet.subtract(mergedGtidSet);
-        MySqlGtidSet.UUIDSet aaaToSend = transactionsToSend.forServerWithId("aaaaaaaa-1111-1111-1111-111111111111");
+        MySqlGtidSet.UUIDSet aaaToSend =
+                transactionsToSend.forServerWithId("aaaaaaaa-1111-1111-1111-111111111111");
         if (aaaToSend != null) {
             for (MySqlGtidSet.Interval interval : aaaToSend.getIntervals()) {
                 assertThat(interval.getStart())
@@ -217,15 +244,19 @@ class GtidUtilsTest {
     /** Tests {@link GtidUtils#computeLatestModeGtidSet} with a completely purged UUID. */
     @Test
     void testLatestModeGtidMergeWithFullyPurgedChannel() {
-        MySqlGtidSet availableServerGtidSet = new MySqlGtidSet("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
-        MySqlGtidSet purgedServerGtid = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-500");
-        MySqlGtidSet checkpointGtidSet = new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:200-400");
+        MySqlGtidSet availableServerGtidSet =
+                new MySqlGtidSet("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
+        MySqlGtidSet purgedServerGtid =
+                new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:1-500");
+        MySqlGtidSet checkpointGtidSet =
+                new MySqlGtidSet("aaaaaaaa-1111-1111-1111-111111111111:200-400");
 
         MySqlGtidSet mergedGtidSet =
                 computeLatestModeGtidSet(
                         availableServerGtidSet, purgedServerGtid, checkpointGtidSet, null);
 
         assertThat(mergedGtidSet.toString()).contains("aaaaaaaa-1111-1111-1111-111111111111:1-400");
-        assertThat(mergedGtidSet.toString()).contains("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
+        assertThat(mergedGtidSet.toString())
+                .contains("bbbbbbbb-2222-2222-2222-222222222222:1-3000");
     }
 }

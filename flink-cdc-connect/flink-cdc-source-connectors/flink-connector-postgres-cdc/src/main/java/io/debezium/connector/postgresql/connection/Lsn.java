@@ -5,23 +5,21 @@
  */
 package io.debezium.connector.postgresql.connection;
 
-import java.nio.ByteBuffer;
-
 import org.postgresql.replication.LogSequenceNumber;
 
+import java.nio.ByteBuffer;
+
 /**
- * Abstraction of PostgreSQL log sequence number, adapted from
- * {@link org.postgresql.replication.LogSequenceNumber}.
+ * Abstraction of PostgreSQL log sequence number, adapted from {@link
+ * org.postgresql.replication.LogSequenceNumber}.
  *
  * @author Jiri Pechanec
- *
  */
 public class Lsn implements Comparable<Lsn> {
 
     /**
-     * Zero is used indicate an invalid pointer. Bootstrap skips the first
-     * possible WAL segment, initializing the first WAL page at XLOG_SEG_SIZE,
-     * so no XLOG record can begin at zero.
+     * Zero is used indicate an invalid pointer. Bootstrap skips the first possible WAL segment,
+     * initializing the first WAL page at XLOG_SEG_SIZE, so no XLOG record can begin at zero.
      */
     public static final Lsn INVALID_LSN = new Lsn(0);
 
@@ -35,8 +33,7 @@ public class Lsn implements Comparable<Lsn> {
     }
 
     /**
-     * @param value
-     *            numeric represent position in the write-ahead log stream
+     * @param value numeric represent position in the write-ahead log stream
      * @return not null LSN instance
      */
     public static Lsn valueOf(Long value) {
@@ -50,8 +47,8 @@ public class Lsn implements Comparable<Lsn> {
     }
 
     /**
-     * @param value
-     *            PostgreSQL JDBC driver domain type representing position in the write-ahead log stream
+     * @param value PostgreSQL JDBC driver domain type representing position in the write-ahead log
+     *     stream
      * @return not null LSN instance
      */
     public static Lsn valueOf(LogSequenceNumber value) {
@@ -64,12 +61,10 @@ public class Lsn implements Comparable<Lsn> {
     /**
      * Create LSN instance by string represent LSN.
      *
-     * @param strValue
-     *            not null string as two hexadecimal numbers of up to 8 digits
-     *            each, separated by a slash. For example {@code 16/3002D50},
-     *            {@code 0/15D68C50}
-     * @return not null LSN instance where if specified string represent have
-     *         not valid form {@link Lsn#INVALID_LSN}
+     * @param strValue not null string as two hexadecimal numbers of up to 8 digits each, separated
+     *     by a slash. For example {@code 16/3002D50}, {@code 0/15D68C50}
+     * @return not null LSN instance where if specified string represent have not valid form {@link
+     *     Lsn#INVALID_LSN}
      */
     public static Lsn valueOf(String strValue) {
         final int slashIndex = strValue.lastIndexOf('/');
@@ -107,9 +102,9 @@ public class Lsn implements Comparable<Lsn> {
     }
 
     /**
-     * @return String represent position in the write-ahead log stream as two
-     *         hexadecimal numbers of up to 8 digits each, separated by a slash.
-     *         For example {@code 16/3002D50}, {@code 0/15D68C50}
+     * @return String represent position in the write-ahead log stream as two hexadecimal numbers of
+     *     up to 8 digits each, separated by a slash. For example {@code 16/3002D50}, {@code
+     *     0/15D68C50}
      */
     public String asString() {
         final ByteBuffer buf = ByteBuffer.allocate(8);
@@ -133,7 +128,6 @@ public class Lsn implements Comparable<Lsn> {
         final Lsn that = (Lsn) o;
 
         return value == that.value;
-
     }
 
     @Override

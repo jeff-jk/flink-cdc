@@ -30,15 +30,15 @@ import io.debezium.converters.custom.CustomConverterServiceProvider;
 import io.debezium.pipeline.spi.ChangeRecordEmitter;
 import io.debezium.pipeline.spi.Partition;
 import io.debezium.processors.PostProcessorRegistryServiceProvider;
-import io.debezium.schema.DataCollectionSchema;
-import io.debezium.spi.schema.DataCollectionId;
 import io.debezium.relational.CustomConverterRegistry;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
+import io.debezium.schema.DataCollectionSchema;
 import io.debezium.service.spi.ServiceRegistry;
 import io.debezium.snapshot.SnapshotLockProvider;
 import io.debezium.snapshot.SnapshotQueryProvider;
 import io.debezium.snapshot.SnapshotterServiceProvider;
+import io.debezium.spi.schema.DataCollectionId;
 import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
@@ -101,7 +101,9 @@ public class PostgresObjectUtils {
         PostgresTaskContext taskContext =
                 new PostgresTaskContext(connectorConfig.getConfig(), connectorConfig);
         // The DebeziumHeaderProducer service resolves the task context through the bean registry.
-        connectorConfig.getBeanRegistry().add(StandardBeanNames.CDC_SOURCE_TASK_CONTEXT, taskContext);
+        connectorConfig
+                .getBeanRegistry()
+                .add(StandardBeanNames.CDC_SOURCE_TASK_CONTEXT, taskContext);
         return taskContext;
     }
 
@@ -175,7 +177,9 @@ public class PostgresObjectUtils {
         short retryCount = 0;
         while (retryCount <= maxRetries) {
             try {
-                LOGGER.info("Creating a new replication connection for {}", connectorConfig.getLogicalName());
+                LOGGER.info(
+                        "Creating a new replication connection for {}",
+                        connectorConfig.getLogicalName());
                 return buildReplicationConnection(postgresConnection, schema, connectorConfig);
             } catch (SQLException ex) {
                 retryCount++;

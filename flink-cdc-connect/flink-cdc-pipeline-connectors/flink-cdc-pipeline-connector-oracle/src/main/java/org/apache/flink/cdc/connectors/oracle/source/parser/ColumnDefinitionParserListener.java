@@ -50,11 +50,11 @@ public class ColumnDefinitionParserListener extends BaseParserListener {
     }
 
     /**
-     * Debezium 3.x rewrote the Oracle PL/SQL grammar: the {@code primary_key_clause} rule is gone and
-     * an inline {@code PRIMARY KEY} now surfaces as an {@code inline_constraint} whose parent is the
-     * {@code column_definition}. This is the same detection upstream's
-     * {@code CreateTableParserListener#exitInline_constraint} uses in 3.6.1; the action taken is the
-     * one this class previously performed in {@code enterPrimary_key_clause}.
+     * Debezium 3.x rewrote the Oracle PL/SQL grammar: the {@code primary_key_clause} rule is gone
+     * and an inline {@code PRIMARY KEY} now surfaces as an {@code inline_constraint} whose parent
+     * is the {@code column_definition}. This is the same detection upstream's {@code
+     * CreateTableParserListener#exitInline_constraint} uses in 3.6.1; the action taken is the one
+     * this class previously performed in {@code enterPrimary_key_clause}.
      *
      * <p>NOT covered by any test in this module (all tests here are container ITs) — needs review.
      */

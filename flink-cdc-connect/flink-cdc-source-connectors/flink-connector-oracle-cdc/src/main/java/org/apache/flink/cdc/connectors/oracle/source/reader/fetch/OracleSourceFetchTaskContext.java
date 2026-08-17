@@ -43,11 +43,6 @@ import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.base.QueueProviderServiceProvider;
 import io.debezium.connector.common.DebeziumHeaderProducerProvider;
-import io.debezium.converters.custom.CustomConverterServiceProvider;
-import io.debezium.processors.PostProcessorRegistryServiceProvider;
-import io.debezium.snapshot.SnapshotLockProvider;
-import io.debezium.snapshot.SnapshotQueryProvider;
-import io.debezium.snapshot.SnapshotterServiceProvider;
 import io.debezium.connector.oracle.OracleChangeEventSourceMetricsFactory;
 import io.debezium.connector.oracle.OracleConnectorConfig;
 import io.debezium.connector.oracle.OracleDatabaseSchema;
@@ -59,6 +54,7 @@ import io.debezium.connector.oracle.SourceInfo;
 import io.debezium.connector.oracle.jdbc.OracleConnectionFactory;
 import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSourceMetrics;
 import io.debezium.connector.oracle.logminer.buffered.BufferedLogMinerOracleOffsetContextLoader;
+import io.debezium.converters.custom.CustomConverterServiceProvider;
 import io.debezium.data.Envelope;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
@@ -66,13 +62,17 @@ import io.debezium.pipeline.metrics.SnapshotChangeEventSourceMetrics;
 import io.debezium.pipeline.source.spi.EventMetadataProvider;
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.spi.Offsets;
+import io.debezium.processors.PostProcessorRegistryServiceProvider;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
+import io.debezium.service.spi.ServiceRegistry;
+import io.debezium.snapshot.SnapshotLockProvider;
+import io.debezium.snapshot.SnapshotQueryProvider;
+import io.debezium.snapshot.SnapshotterService;
+import io.debezium.snapshot.SnapshotterServiceProvider;
 import io.debezium.spi.schema.DataCollectionId;
 import io.debezium.spi.topic.TopicNamingStrategy;
-import io.debezium.service.spi.ServiceRegistry;
-import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Collect;
 import io.debezium.util.Strings;
 import oracle.sql.ROWID;
@@ -142,7 +142,9 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
                 sourceSplitBase.getTableSchemas().values());
         this.taskContext = new OracleTaskContext(connectorConfig.getConfig(), connectorConfig);
         // The DebeziumHeaderProducer service resolves the task context through the bean registry.
-        connectorConfig.getBeanRegistry().add(StandardBeanNames.CDC_SOURCE_TASK_CONTEXT, taskContext);
+        connectorConfig
+                .getBeanRegistry()
+                .add(StandardBeanNames.CDC_SOURCE_TASK_CONTEXT, taskContext);
         this.databaseSchema =
                 OracleUtils.createOracleDatabaseSchema(connectorConfig, connection, taskContext);
         // todo logMiner or xStream

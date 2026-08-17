@@ -354,8 +354,8 @@ public class MySqlSourceConfigFactory implements Serializable {
     }
 
     /**
-     * Mirrors Debezium 1.9's {@code MySqlConnectorConfig#randomServerId}, which Debezium 3.x removed
-     * along with the default value of {@code database.server.id}.
+     * Mirrors Debezium 1.9's {@code MySqlConnectorConfig#randomServerId}, which Debezium 3.x
+     * removed along with the default value of {@code database.server.id}.
      */
     private static int randomServerId() {
         int lowestServerId = 5400;
@@ -390,8 +390,7 @@ public class MySqlSourceConfigFactory implements Serializable {
         // Debezium 3.x builds the JDBC configuration from configuration.subset("database.", true),
         // which drops the unprefixed connect.timeout.ms, so the JDBC url's ${connectTimeout} would
         // fall back to the 30s default. Provide the prefixed key as well.
-        props.setProperty(
-                "database.connect.timeout.ms", String.valueOf(connectTimeout.toMillis()));
+        props.setProperty("database.connect.timeout.ms", String.valueOf(connectTimeout.toMillis()));
         // the underlying debezium reader should always capture the schema changes and forward them.
         // Note: the includeSchemaChanges parameter is used to control emitting the schema record,
         // only DataStream API program need to emit the schema record, the Table API need not
@@ -415,7 +414,8 @@ public class MySqlSourceConfigFactory implements Serializable {
             props.setProperty("database.server.id", String.valueOf(serverId));
         } else {
             // Debezium 3.x dropped the random default of 'database.server.id' (1.9's
-            // MySqlConnectorConfig.SERVER_ID had .withDefault(MySqlConnectorConfig::randomServerId))
+            // MySqlConnectorConfig.SERVER_ID had
+            // .withDefault(MySqlConnectorConfig::randomServerId))
             // and BinlogConnectorConfig#getServerId now throws on a missing value.
             props.setProperty("database.server.id", String.valueOf(randomServerId()));
         }

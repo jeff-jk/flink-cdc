@@ -5,15 +5,6 @@
  */
 package io.debezium.relational;
 
-import java.util.function.Predicate;
-import java.util.regex.Pattern;
-
-import org.apache.kafka.common.config.ConfigDef.Importance;
-import org.apache.kafka.common.config.ConfigDef.Type;
-import org.apache.kafka.common.config.ConfigDef.Width;
-import org.apache.kafka.connect.errors.ConnectException;
-import org.apache.kafka.connect.source.SourceConnector;
-
 import io.debezium.config.ConfigDefinition;
 import io.debezium.config.Configuration;
 import io.debezium.config.Field;
@@ -24,17 +15,28 @@ import io.debezium.relational.history.HistoryRecordComparator;
 import io.debezium.relational.history.SchemaHistory;
 import io.debezium.relational.history.SchemaHistoryListener;
 import io.debezium.relational.history.SchemaHistoryMetrics;
+import org.apache.kafka.common.config.ConfigDef.Importance;
+import org.apache.kafka.common.config.ConfigDef.Type;
+import org.apache.kafka.common.config.ConfigDef.Width;
+import org.apache.kafka.connect.errors.ConnectException;
+import org.apache.kafka.connect.source.SourceConnector;
+
+import java.util.function.Predicate;
+import java.util.regex.Pattern;
 
 /**
- * Configuration options shared across the relational CDC connectors which use a persistent database schema history.
+ * Configuration options shared across the relational CDC connectors which use a persistent database
+ * schema history.
  *
  * @author Gunnar Morling
  */
-public abstract class HistorizedRelationalDatabaseConnectorConfig extends RelationalDatabaseConnectorConfig {
+public abstract class HistorizedRelationalDatabaseConnectorConfig
+        extends RelationalDatabaseConnectorConfig {
 
     protected static final int DEFAULT_SNAPSHOT_FETCH_SIZE = 2_000;
 
-    private static final String DEFAULT_SCHEMA_HISTORY = "io.debezium.storage.kafka.history.KafkaSchemaHistory";
+    private static final String DEFAULT_SCHEMA_HISTORY =
+            "io.debezium.storage.kafka.history.KafkaSchemaHistory";
 
     private final boolean useCatalogBeforeSchema;
     private final Class<? extends SourceConnector> connectorClass;
@@ -45,76 +47,109 @@ public abstract class HistorizedRelationalDatabaseConnectorConfig extends Relati
     protected boolean storeOnlyCapturedDatabasesDdl;
 
     /**
-     * The database schema history class is hidden in the {@link #configDef()} since that is designed to work with a user interface,
-     * and in these situations using Kafka is the only way to go.
+     * The database schema history class is hidden in the {@link #configDef()} since that is
+     * designed to work with a user interface, and in these situations using Kafka is the only way
+     * to go.
      */
-    public static final Field SCHEMA_HISTORY = Field.create("schema.history.internal")
-            .withDisplayName("Database schema history class")
-            .withType(Type.CLASS)
-            .withWidth(Width.LONG)
-            .withImportance(Importance.LOW)
-            .withInvisibleRecommender()
-            .withDescription("The name of the SchemaHistory class that should be used to store and recover database schema changes. "
-                    + "The configuration properties for the history are prefixed with the '"
-                    + SchemaHistory.CONFIGURATION_FIELD_PREFIX_STRING + "' string.")
-            .withDefault(DEFAULT_SCHEMA_HISTORY);
+    public static final Field SCHEMA_HISTORY =
+            Field.create("schema.history.internal")
+                    .withDisplayName("Database schema history class")
+                    .withType(Type.CLASS)
+                    .withWidth(Width.LONG)
+                    .withImportance(Importance.LOW)
+                    .withInvisibleRecommender()
+                    .withDescription(
+                            "The name of the SchemaHistory class that should be used to store and recover database schema changes. "
+                                    + "The configuration properties for the history are prefixed with the '"
+                                    + SchemaHistory.CONFIGURATION_FIELD_PREFIX_STRING
+                                    + "' string.")
+                    .withDefault(DEFAULT_SCHEMA_HISTORY);
 
     /**
      * Copied from Flink CDC: allows disabling JMX schema-history metrics; several embedded engines
      * may run in one JVM (one per Flink source subtask) and the JMX MBean names would collide.
      */
-    public static final Field JMX_METRICS_ENABLED = Field.create(SchemaHistory.CONFIGURATION_FIELD_PREFIX_STRING + "metrics.enabled")
-            .withDisplayName("Enable schema history JMX metrics")
-            .withType(Type.BOOLEAN)
-            .withImportance(Importance.LOW)
-            .withDescription("Whether to enable JMX history metrics")
-            .withDefault(false);
+    public static final Field JMX_METRICS_ENABLED =
+            Field.create(SchemaHistory.CONFIGURATION_FIELD_PREFIX_STRING + "metrics.enabled")
+                    .withDisplayName("Enable schema history JMX metrics")
+                    .withType(Type.BOOLEAN)
+                    .withImportance(Importance.LOW)
+                    .withDescription("Whether to enable JMX history metrics")
+                    .withDefault(false);
 
-    public static final Field SKIP_UNPARSEABLE_DDL_STATEMENTS = SchemaHistory.SKIP_UNPARSEABLE_DDL_STATEMENTS;
+    public static final Field SKIP_UNPARSEABLE_DDL_STATEMENTS =
+            SchemaHistory.SKIP_UNPARSEABLE_DDL_STATEMENTS;
 
-    public static final Field STORE_ONLY_CAPTURED_TABLES_DDL = SchemaHistory.STORE_ONLY_CAPTURED_TABLES_DDL;
+    public static final Field STORE_ONLY_CAPTURED_TABLES_DDL =
+            SchemaHistory.STORE_ONLY_CAPTURED_TABLES_DDL;
 
-    public static final Field STORE_ONLY_CAPTURED_DATABASES_DDL = SchemaHistory.STORE_ONLY_CAPTURED_DATABASES_DDL;
+    public static final Field STORE_ONLY_CAPTURED_DATABASES_DDL =
+            SchemaHistory.STORE_ONLY_CAPTURED_DATABASES_DDL;
 
-    protected static final ConfigDefinition CONFIG_DEFINITION = RelationalDatabaseConnectorConfig.CONFIG_DEFINITION.edit()
-            .history(
-                    SCHEMA_HISTORY,
-                    SKIP_UNPARSEABLE_DDL_STATEMENTS,
-                    STORE_ONLY_CAPTURED_TABLES_DDL,
-                    STORE_ONLY_CAPTURED_DATABASES_DDL)
-            .create();
+    protected static final ConfigDefinition CONFIG_DEFINITION =
+            RelationalDatabaseConnectorConfig.CONFIG_DEFINITION
+                    .edit()
+                    .history(
+                            SCHEMA_HISTORY,
+                            SKIP_UNPARSEABLE_DDL_STATEMENTS,
+                            STORE_ONLY_CAPTURED_TABLES_DDL,
+                            STORE_ONLY_CAPTURED_DATABASES_DDL)
+                    .create();
 
-    protected HistorizedRelationalDatabaseConnectorConfig(Class<? extends SourceConnector> connectorClass,
-                                                          Configuration config,
-                                                          TableFilter systemTablesFilter,
-                                                          boolean useCatalogBeforeSchema,
-                                                          int defaultSnapshotFetchSize,
-                                                          ColumnFilterMode columnFilterMode,
-                                                          boolean multiPartitionMode) {
-        this(connectorClass, config, systemTablesFilter, TableId::toString, useCatalogBeforeSchema,
-                defaultSnapshotFetchSize, columnFilterMode, multiPartitionMode);
+    protected HistorizedRelationalDatabaseConnectorConfig(
+            Class<? extends SourceConnector> connectorClass,
+            Configuration config,
+            TableFilter systemTablesFilter,
+            boolean useCatalogBeforeSchema,
+            int defaultSnapshotFetchSize,
+            ColumnFilterMode columnFilterMode,
+            boolean multiPartitionMode) {
+        this(
+                connectorClass,
+                config,
+                systemTablesFilter,
+                TableId::toString,
+                useCatalogBeforeSchema,
+                defaultSnapshotFetchSize,
+                columnFilterMode,
+                multiPartitionMode);
     }
 
-    protected HistorizedRelationalDatabaseConnectorConfig(Class<? extends SourceConnector> connectorClass,
-                                                          Configuration config,
-                                                          TableFilter systemTablesFilter,
-                                                          TableIdToStringMapper tableIdMapper,
-                                                          boolean useCatalogBeforeSchema,
-                                                          ColumnFilterMode columnFilterMode,
-                                                          boolean multiPartitionMode) {
-        this(connectorClass, config, systemTablesFilter, tableIdMapper, useCatalogBeforeSchema,
-                DEFAULT_SNAPSHOT_FETCH_SIZE, columnFilterMode, multiPartitionMode);
+    protected HistorizedRelationalDatabaseConnectorConfig(
+            Class<? extends SourceConnector> connectorClass,
+            Configuration config,
+            TableFilter systemTablesFilter,
+            TableIdToStringMapper tableIdMapper,
+            boolean useCatalogBeforeSchema,
+            ColumnFilterMode columnFilterMode,
+            boolean multiPartitionMode) {
+        this(
+                connectorClass,
+                config,
+                systemTablesFilter,
+                tableIdMapper,
+                useCatalogBeforeSchema,
+                DEFAULT_SNAPSHOT_FETCH_SIZE,
+                columnFilterMode,
+                multiPartitionMode);
     }
 
-    protected HistorizedRelationalDatabaseConnectorConfig(Class<? extends SourceConnector> connectorClass,
-                                                          Configuration config,
-                                                          TableFilter systemTablesFilter,
-                                                          TableIdToStringMapper tableIdMapper,
-                                                          boolean useCatalogBeforeSchema,
-                                                          int defaultSnapshotFetchSize,
-                                                          ColumnFilterMode columnFilterMode,
-                                                          boolean multiPartitionMode) {
-        super(config, systemTablesFilter, tableIdMapper, defaultSnapshotFetchSize, columnFilterMode, useCatalogBeforeSchema);
+    protected HistorizedRelationalDatabaseConnectorConfig(
+            Class<? extends SourceConnector> connectorClass,
+            Configuration config,
+            TableFilter systemTablesFilter,
+            TableIdToStringMapper tableIdMapper,
+            boolean useCatalogBeforeSchema,
+            int defaultSnapshotFetchSize,
+            ColumnFilterMode columnFilterMode,
+            boolean multiPartitionMode) {
+        super(
+                config,
+                systemTablesFilter,
+                tableIdMapper,
+                defaultSnapshotFetchSize,
+                columnFilterMode,
+                useCatalogBeforeSchema);
         this.useCatalogBeforeSchema = useCatalogBeforeSchema;
         this.connectorClass = connectorClass;
         this.multiPartitionMode = multiPartitionMode;
@@ -124,34 +159,44 @@ public abstract class HistorizedRelationalDatabaseConnectorConfig extends Relati
         this.storeOnlyCapturedDatabasesDdl = config.getBoolean(STORE_ONLY_CAPTURED_DATABASES_DDL);
     }
 
-    /**
-     * Returns a configured (but not yet started) instance of the database schema history.
-     */
+    /** Returns a configured (but not yet started) instance of the database schema history. */
     public SchemaHistory getSchemaHistory() {
         Configuration config = getConfig();
 
         SchemaHistory schemaHistory = config.getInstance(SCHEMA_HISTORY, SchemaHistory.class);
         if (schemaHistory == null) {
-            throw new ConnectException("Unable to instantiate the database schema history class " +
-                    config.getString(SCHEMA_HISTORY));
+            throw new ConnectException(
+                    "Unable to instantiate the database schema history class "
+                            + config.getString(SCHEMA_HISTORY));
         }
 
         // Do not remove the prefix from the subset of config properties ...
-        Configuration schemaHistoryConfig = config.subset(SchemaHistory.CONFIGURATION_FIELD_PREFIX_STRING, false)
-                .edit()
-                .with(config.subset(Field.INTERNAL_PREFIX + SchemaHistory.CONFIGURATION_FIELD_PREFIX_STRING, false))
-                .withDefault(SchemaHistory.NAME, getLogicalName() + "-schemahistory")
-                .withDefault(SchemaHistory.INTERNAL_CONNECTOR_CLASS, connectorClass.getName())
-                .withDefault(SchemaHistory.INTERNAL_CONNECTOR_ID, logicalName)
-                .build();
+        Configuration schemaHistoryConfig =
+                config.subset(SchemaHistory.CONFIGURATION_FIELD_PREFIX_STRING, false)
+                        .edit()
+                        .with(
+                                config.subset(
+                                        Field.INTERNAL_PREFIX
+                                                + SchemaHistory.CONFIGURATION_FIELD_PREFIX_STRING,
+                                        false))
+                        .withDefault(SchemaHistory.NAME, getLogicalName() + "-schemahistory")
+                        .withDefault(
+                                SchemaHistory.INTERNAL_CONNECTOR_CLASS, connectorClass.getName())
+                        .withDefault(SchemaHistory.INTERNAL_CONNECTOR_ID, logicalName)
+                        .build();
 
         // Copied from Flink CDC: only register JMX metrics when explicitly enabled to avoid MBean
         // name collisions between multiple embedded engines in the same JVM.
-        SchemaHistoryListener listener = config.getBoolean(JMX_METRICS_ENABLED)
-                ? new SchemaHistoryMetrics(this, multiPartitionMode())
-                : SchemaHistoryListener.NOOP;
+        SchemaHistoryListener listener =
+                config.getBoolean(JMX_METRICS_ENABLED)
+                        ? new SchemaHistoryMetrics(this, multiPartitionMode())
+                        : SchemaHistoryListener.NOOP;
         HistoryRecordComparator historyComparator = getHistoryRecordComparator();
-        schemaHistory.configure(schemaHistoryConfig, historyComparator, listener, useCatalogBeforeSchema()); // validates
+        schemaHistory.configure(
+                schemaHistoryConfig,
+                historyComparator,
+                listener,
+                useCatalogBeforeSchema()); // validates
 
         return schemaHistory;
     }
@@ -167,7 +212,9 @@ public abstract class HistorizedRelationalDatabaseConnectorConfig extends Relati
     private Predicate<String> createDdlFilter(Configuration config) {
         // Set up the DDL filter
         final String ddlFilter = config.getString(SchemaHistory.DDL_FILTER);
-        return (ddlFilter != null) ? Predicates.includes(ddlFilter, Pattern.CASE_INSENSITIVE | Pattern.DOTALL) : (x -> false);
+        return (ddlFilter != null)
+                ? Predicates.includes(ddlFilter, Pattern.CASE_INSENSITIVE | Pattern.DOTALL)
+                : (x -> false);
     }
 
     public Predicate<String> ddlFilter() {
@@ -187,10 +234,10 @@ public abstract class HistorizedRelationalDatabaseConnectorConfig extends Relati
     }
 
     /**
-     * Returns a comparator to be used when recovering records from the schema history, making sure no history entries
-     * newer than the offset we resume from are recovered (which could happen when restarting a connector after history
-     * records have been persisted but no new offset has been committed yet).
+     * Returns a comparator to be used when recovering records from the schema history, making sure
+     * no history entries newer than the offset we resume from are recovered (which could happen
+     * when restarting a connector after history records have been persisted but no new offset has
+     * been committed yet).
      */
     public abstract HistoryRecordComparator getHistoryRecordComparator();
-
 }

@@ -23,16 +23,15 @@ import io.debezium.config.Configuration;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
 import io.debezium.relational.ddl.DdlParser;
+import io.debezium.relational.history.HistoryRecord;
+import io.debezium.relational.history.HistoryRecordComparator;
 import io.debezium.relational.history.SchemaHistory;
 import io.debezium.relational.history.SchemaHistoryException;
 import io.debezium.relational.history.SchemaHistoryListener;
-import io.debezium.relational.history.HistoryRecord;
-import io.debezium.relational.history.HistoryRecordComparator;
-
-import java.time.Instant;
 import io.debezium.relational.history.TableChanges;
 import io.debezium.schema.DatabaseSchema;
 
+import java.time.Instant;
 import java.util.Collection;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -138,7 +137,8 @@ public class FlinkDatabaseSchemaHistory implements SchemaHistory {
             }
         }
         listener.onChangeApplied(
-                new HistoryRecord(source, position, databaseName, schemaName, ddl, changes, timestamp));
+                new HistoryRecord(
+                        source, position, databaseName, schemaName, ddl, changes, timestamp));
     }
 
     @Override

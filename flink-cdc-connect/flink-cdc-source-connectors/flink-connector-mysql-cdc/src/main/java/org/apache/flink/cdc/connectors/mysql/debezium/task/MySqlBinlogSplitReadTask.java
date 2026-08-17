@@ -28,14 +28,14 @@ import org.apache.flink.cdc.connectors.mysql.source.utils.RecordUtils;
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.event.Event;
 import io.debezium.DebeziumException;
-import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
+import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlOffsetContext;
 import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSource;
-import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSourceMetrics;
 import io.debezium.connector.mysql.MySqlTaskContext;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.relational.TableId;
 import io.debezium.snapshot.SnapshotterService;
@@ -107,12 +107,13 @@ public class MySqlBinlogSplitReadTask extends MySqlStreamingChangeEventSource {
     }
 
     /**
-     * Debezium 3.x calls {@code client.setGtidSet("")} when the restored offset carries no GTID set.
-     * With {@code mysql-binlog-connector-java 0.41.0} that flips {@code BinaryLogClient.gtidEnabled}
-     * on <em>permanently</em> while leaving the GTID set {@code null}, and the very next
-     * {@code DumpBinaryLogGtidCommand} NPEs. Flink starts binlog splits from an explicit
-     * file/position whenever the split has no GTID set (startup from timestamp, from a binlog
-     * file/position, or from the earliest offset), which is exactly what Debezium 1.9 did here.
+     * Debezium 3.x calls {@code client.setGtidSet("")} when the restored offset carries no GTID
+     * set. With {@code mysql-binlog-connector-java 0.41.0} that flips {@code
+     * BinaryLogClient.gtidEnabled} on <em>permanently</em> while leaving the GTID set {@code null},
+     * and the very next {@code DumpBinaryLogGtidCommand} NPEs. Flink starts binlog splits from an
+     * explicit file/position whenever the split has no GTID set (startup from timestamp, from a
+     * binlog file/position, or from the earliest offset), which is exactly what Debezium 1.9 did
+     * here.
      */
     @Override
     protected boolean shouldRecoverUsingGtid() {

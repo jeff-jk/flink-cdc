@@ -147,7 +147,7 @@ public class OracleSource {
             // and
             // underscores should be used.
             // Debezium 3.x: "database.server.name" was renamed to "topic.prefix".
-        props.setProperty("topic.prefix", DATABASE_SERVER_NAME);
+            props.setProperty("topic.prefix", DATABASE_SERVER_NAME);
             props.setProperty("database.user", checkNotNull(username));
             props.setProperty("database.password", checkNotNull(password));
 

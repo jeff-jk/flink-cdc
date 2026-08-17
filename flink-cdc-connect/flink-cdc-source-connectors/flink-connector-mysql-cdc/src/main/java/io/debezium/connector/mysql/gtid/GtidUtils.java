@@ -30,10 +30,10 @@ import java.util.function.Predicate;
  * Utils for handling GTIDs.
  *
  * <p>Flink-authored (no vanilla Debezium counterpart). Ported from Debezium 1.9.8's {@code
- * io.debezium.connector.mysql.GtidSet} model to Debezium 3.6's {@link MySqlGtidSet}. The class lives
- * in {@code io.debezium.connector.mysql.gtid} (rather than {@code io.debezium.connector.mysql}) so
- * that it can reach {@link MySqlGtidSet}'s {@code protected} constructors, which are the only way to
- * build a {@link MySqlGtidSet} from computed intervals.
+ * io.debezium.connector.mysql.GtidSet} model to Debezium 3.6's {@link MySqlGtidSet}. The class
+ * lives in {@code io.debezium.connector.mysql.gtid} (rather than {@code
+ * io.debezium.connector.mysql}) so that it can reach {@link MySqlGtidSet}'s {@code protected}
+ * constructors, which are the only way to build a {@link MySqlGtidSet} from computed intervals.
  */
 public class GtidUtils {
 
@@ -125,8 +125,7 @@ public class GtidUtils {
                     // First, check if any part comes before earliest restored
                     if (serverInterval.getStart() < earliestRestoredTx) {
                         long end = Math.min(serverInterval.getEnd(), earliestRestoredTx - 1);
-                        merged.add(
-                                new MySqlGtidSet.Interval(serverInterval.getStart(), end));
+                        merged.add(new MySqlGtidSet.Interval(serverInterval.getStart(), end));
                     }
 
                     // Then check for overlaps with restored intervals
@@ -197,8 +196,7 @@ public class GtidUtils {
     }
 
     private static long getMinIntervalStart(List<MySqlGtidSet.Interval> intervals) {
-        return Collections.min(
-                        intervals, Comparator.comparingLong(MySqlGtidSet.Interval::getStart))
+        return Collections.min(intervals, Comparator.comparingLong(MySqlGtidSet.Interval::getStart))
                 .getStart();
     }
 

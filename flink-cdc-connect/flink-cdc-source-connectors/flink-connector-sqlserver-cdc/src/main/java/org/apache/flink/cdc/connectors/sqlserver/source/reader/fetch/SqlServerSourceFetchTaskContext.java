@@ -32,6 +32,7 @@ import org.apache.flink.cdc.connectors.sqlserver.source.utils.SqlServerUtils;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.base.ChangeEventQueue.Builder;
 import io.debezium.connector.sqlserver.SourceInfo;
@@ -47,7 +48,6 @@ import io.debezium.data.Envelope.FieldName;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
-import io.debezium.config.CommonConnectorConfig;
 import io.debezium.pipeline.metrics.DefaultChangeEventSourceMetricsFactory;
 import io.debezium.pipeline.metrics.SnapshotChangeEventSourceMetrics;
 import io.debezium.pipeline.metrics.StreamingChangeEventSourceMetrics;
@@ -132,8 +132,7 @@ public class SqlServerSourceFetchTaskContext extends JdbcSourceFetchTaskContext 
 
         // Debezium 3.x: SqlServerTaskContext is a plain CdcSourceTaskContext built from the raw
         // configuration, and SqlServerDatabaseSchema now needs it, so it must be created first.
-        this.taskContext =
-                new SqlServerTaskContext(connectorConfig.getConfig(), connectorConfig);
+        this.taskContext = new SqlServerTaskContext(connectorConfig.getConfig(), connectorConfig);
         SqlServerObjectUtils.registerTaskContextBean(connectorConfig, taskContext);
 
         this.databaseSchema =

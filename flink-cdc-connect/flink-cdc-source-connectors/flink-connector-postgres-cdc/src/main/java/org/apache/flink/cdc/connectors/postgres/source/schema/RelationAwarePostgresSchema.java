@@ -40,7 +40,12 @@ public class RelationAwarePostgresSchema extends PostgresSchema {
             TopicNamingStrategy<TableId> topicNamingStrategy,
             PostgresValueConverter valueConverter,
             CustomConverterRegistry customConverterRegistry) {
-        super(taskContext, defaultValueConverter, topicNamingStrategy, valueConverter, customConverterRegistry);
+        super(
+                taskContext,
+                defaultValueConverter,
+                topicNamingStrategy,
+                valueConverter,
+                customConverterRegistry);
     }
 
     public void setDispatcher(SchemaDispatcher dispatcher) {

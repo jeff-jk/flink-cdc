@@ -130,8 +130,7 @@ public class SqlServerSource {
             props.setProperty("database.user", checkNotNull(username));
             props.setProperty("database.password", checkNotNull(password));
             props.setProperty("database.port", String.valueOf(port));
-            props.setProperty(
-                    "schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
+            props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
             props.setProperty("database.dbname", checkNotNull(database));
             // Debezium 3.x: SqlServerConnectorConfig no longer reads "database.dbname"; the list
             // of captured databases is configured through "database.names".

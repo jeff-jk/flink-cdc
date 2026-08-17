@@ -30,15 +30,15 @@ import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import io.debezium.bean.StandardBeanNames;
 import io.debezium.connector.AbstractSourceInfo;
 import io.debezium.connector.base.ChangeEventQueue;
-import io.debezium.connector.mysql.gtid.MySqlGtidSet;
-import io.debezium.connector.mysql.gtid.GtidUtils;
 import io.debezium.connector.mysql.MySqlChangeEventSourceMetricsFactory;
-import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlOffsetContext;
 import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSourceMetrics;
+import io.debezium.connector.mysql.gtid.GtidUtils;
+import io.debezium.connector.mysql.gtid.MySqlGtidSet;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.data.Envelope;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
@@ -49,12 +49,12 @@ import io.debezium.pipeline.source.spi.EventMetadataProvider;
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.spi.Offsets;
 import io.debezium.relational.TableId;
+import io.debezium.schema.SchemaNameAdjuster;
 import io.debezium.snapshot.SnapshotterService;
 import io.debezium.spi.schema.DataCollectionId;
 import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Clock;
 import io.debezium.util.Collect;
-import io.debezium.schema.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Struct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -182,9 +182,7 @@ public class StatefulTaskContext implements AutoCloseable {
 
         this.signalEventDispatcher =
                 new SignalEventDispatcher(
-                        offsetContext.getOffset(),
-                        topicNamingStrategy.schemaChangeTopic(),
-                        queue);
+                        offsetContext.getOffset(), topicNamingStrategy.schemaChangeTopic(), queue);
 
         final MySqlChangeEventSourceMetricsFactory changeEventSourceMetricsFactory =
                 new MySqlChangeEventSourceMetricsFactory(
@@ -274,7 +272,8 @@ public class StatefulTaskContext implements AutoCloseable {
         // the GTID. This is done to address the issue of being unable to recover from a checkpoint
         // in certain startup
         // modes.
-        MySqlGtidSet gtidSet = GtidUtils.fixRestoredGtidSet(availableGtidSet, new MySqlGtidSet(gtidStr));
+        MySqlGtidSet gtidSet =
+                GtidUtils.fixRestoredGtidSet(availableGtidSet, new MySqlGtidSet(gtidStr));
         LOG.info("Merged GTID set is {}", gtidSet);
 
         if (gtidSet.isContainedWithin(availableGtidSet)) {

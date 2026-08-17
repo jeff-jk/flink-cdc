@@ -80,7 +80,8 @@ public class OracleSourceConfigFactory extends JdbcSourceConfigFactory {
         // database history
         props.setProperty(
                 "schema.history.internal", EmbeddedFlinkDatabaseHistory.class.getCanonicalName());
-        props.setProperty("schema.history.internal.instance.name", UUID.randomUUID() + "_" + subtaskId);
+        props.setProperty(
+                "schema.history.internal.instance.name", UUID.randomUUID() + "_" + subtaskId);
         props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
         props.setProperty("schema.history.internal.refer.ddl", String.valueOf(true));
         props.setProperty("connect.timeout.ms", String.valueOf(connectTimeout.toMillis()));

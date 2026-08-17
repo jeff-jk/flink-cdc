@@ -20,7 +20,6 @@ package org.apache.flink.cdc.connectors.postgres.testutils;
 import io.debezium.config.Configuration;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.jdbc.JdbcConfiguration;
-import io.debezium.relational.RelationalDatabaseConnectorConfig;
 
 /** A helper class for testing. */
 public class TestHelper {

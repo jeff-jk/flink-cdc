@@ -5,12 +5,6 @@
  */
 package io.debezium.connector.sqlserver;
 
-import java.time.Instant;
-import java.util.HashMap;
-import java.util.Map;
-
-import org.apache.kafka.connect.data.Schema;
-
 import io.debezium.connector.AbstractSourceInfo;
 import io.debezium.connector.SnapshotRecord;
 import io.debezium.connector.SnapshotType;
@@ -20,14 +14,19 @@ import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.txmetadata.TransactionContext;
 import io.debezium.relational.TableId;
 import io.debezium.spi.schema.DataCollectionId;
+import org.apache.kafka.connect.data.Schema;
+
+import java.time.Instant;
+import java.util.HashMap;
+import java.util.Map;
 
 /**
  * Copied from Debezium project (v3.6.1.Final) to modify the
  * io.debezium.connector.sqlserver.SqlServerOffsetContext.Loader#load(java.util.Map) method. The
  * original method is not able to get the eventSerialNo from the offset map when it is stored as a
  * String, which is always the case for Flink CDC because
- * org.apache.flink.cdc.connectors.base.source.meta.offset.Offset keeps offsets as
- * {@code Map<String, String>}.
+ * org.apache.flink.cdc.connectors.base.source.meta.offset.Offset keeps offsets as {@code
+ * Map<String, String>}.
  */
 public class SqlServerOffsetContext extends CommonOffsetContext<SourceInfo> {
 
@@ -35,14 +34,17 @@ public class SqlServerOffsetContext extends CommonOffsetContext<SourceInfo> {
     private final TransactionContext transactionContext;
     private final IncrementalSnapshotContext<TableId> incrementalSnapshotContext;
 
-    /**
-     * The index of the current event within the current transaction.
-     */
+    /** The index of the current event within the current transaction. */
     private long eventSerialNo;
 
-    public SqlServerOffsetContext(SqlServerConnectorConfig connectorConfig, TxLogPosition position, SnapshotType snapshot,
-                                  boolean snapshotCompleted, long eventSerialNo, TransactionContext transactionContext,
-                                  IncrementalSnapshotContext<TableId> incrementalSnapshotContext) {
+    public SqlServerOffsetContext(
+            SqlServerConnectorConfig connectorConfig,
+            TxLogPosition position,
+            SnapshotType snapshot,
+            boolean snapshotCompleted,
+            long eventSerialNo,
+            TransactionContext transactionContext,
+            IncrementalSnapshotContext<TableId> incrementalSnapshotContext) {
         super(new SourceInfo(connectorConfig), snapshotCompleted);
 
         sourceInfo.setCommitLsn(position.getCommitLsn());
@@ -51,8 +53,7 @@ public class SqlServerOffsetContext extends CommonOffsetContext<SourceInfo> {
 
         if (this.snapshotCompleted) {
             postSnapshotCompletion();
-        }
-        else {
+        } else {
             setSnapshot(snapshot);
             sourceInfo.setSnapshot(snapshot != null ? SnapshotRecord.TRUE : SnapshotRecord.FALSE);
         }
@@ -61,8 +62,18 @@ public class SqlServerOffsetContext extends CommonOffsetContext<SourceInfo> {
         this.incrementalSnapshotContext = incrementalSnapshotContext;
     }
 
-    public SqlServerOffsetContext(SqlServerConnectorConfig connectorConfig, TxLogPosition position, SnapshotType snapshot, boolean snapshotCompleted) {
-        this(connectorConfig, position, snapshot, snapshotCompleted, 1, new TransactionContext(),
+    public SqlServerOffsetContext(
+            SqlServerConnectorConfig connectorConfig,
+            TxLogPosition position,
+            SnapshotType snapshot,
+            boolean snapshotCompleted) {
+        this(
+                connectorConfig,
+                position,
+                snapshot,
+                snapshotCompleted,
+                1,
+                new TransactionContext(),
                 new SqlServerIncrementalSnapshotContext<>());
     }
 
@@ -74,10 +85,13 @@ public class SqlServerOffsetContext extends CommonOffsetContext<SourceInfo> {
             offset.put(SNAPSHOT_COMPLETED_KEY, snapshotCompleted);
         }
         offset.put(SourceInfo.COMMIT_LSN_KEY, sourceInfo.getCommitLsn().toString());
-        offset.put(SourceInfo.CHANGE_LSN_KEY,
+        offset.put(
+                SourceInfo.CHANGE_LSN_KEY,
                 sourceInfo.getChangeLsn() == null ? null : sourceInfo.getChangeLsn().toString());
         offset.put(SourceInfo.EVENT_SERIAL_NO_KEY, eventSerialNo);
-        return sourceInfo.isSnapshot() ? offset : incrementalSnapshotContext.store(transactionContext.store(offset));
+        return sourceInfo.isSnapshot()
+                ? offset
+                : incrementalSnapshotContext.store(transactionContext.store(offset));
     }
 
     @Override
@@ -96,8 +110,7 @@ public class SqlServerOffsetContext extends CommonOffsetContext<SourceInfo> {
     public void setChangePosition(TxLogPosition position, int eventCount) {
         if (getChangePosition().equals(position)) {
             eventSerialNo += eventCount;
-        }
-        else {
+        } else {
             eventSerialNo = eventCount;
         }
         sourceInfo.setCommitLsn(position.getCommitLsn());
@@ -124,34 +137,43 @@ public class SqlServerOffsetContext extends CommonOffsetContext<SourceInfo> {
             final SnapshotType snapshot = loadSnapshot(offset).orElse(null);
             final boolean snapshotCompleted = loadSnapshotCompleted(offset);
 
-            // only introduced in 0.10.Beta1, so it might be not present when upgrading from earlier versions
+            // only introduced in 0.10.Beta1, so it might be not present when upgrading from earlier
+            // versions
             // FLINK CDC PATCH: the value may be a String (Flink CDC stores offsets as
             // Map<String, String>), so convert it instead of blindly casting to Long.
             long eventSerialNo;
             Object eventSerialNoObj = offset.get(SourceInfo.EVENT_SERIAL_NO_KEY);
             if (eventSerialNoObj == null) {
                 eventSerialNo = 0L;
-            }
-            else if (eventSerialNoObj instanceof String) {
+            } else if (eventSerialNoObj instanceof String) {
                 eventSerialNo = Long.parseLong((String) eventSerialNoObj);
-            }
-            else {
+            } else {
                 eventSerialNo = ((Number) eventSerialNoObj).longValue();
             }
 
-            return new SqlServerOffsetContext(connectorConfig, TxLogPosition.valueOf(commitLsn, changeLsn), snapshot, snapshotCompleted, eventSerialNo,
-                    TransactionContext.load(offset), SqlServerIncrementalSnapshotContext.load(offset));
+            return new SqlServerOffsetContext(
+                    connectorConfig,
+                    TxLogPosition.valueOf(commitLsn, changeLsn),
+                    snapshot,
+                    snapshotCompleted,
+                    eventSerialNo,
+                    TransactionContext.load(offset),
+                    SqlServerIncrementalSnapshotContext.load(offset));
         }
     }
 
     @Override
     public String toString() {
-        return "SqlServerOffsetContext [" +
-                "sourceInfoSchema=" + sourceInfoSchema +
-                ", sourceInfo=" + sourceInfo +
-                ", snapshotCompleted=" + snapshotCompleted +
-                ", eventSerialNo=" + eventSerialNo +
-                "]";
+        return "SqlServerOffsetContext ["
+                + "sourceInfoSchema="
+                + sourceInfoSchema
+                + ", sourceInfo="
+                + sourceInfo
+                + ", snapshotCompleted="
+                + snapshotCompleted
+                + ", eventSerialNo="
+                + eventSerialNo
+                + "]";
     }
 
     @Override

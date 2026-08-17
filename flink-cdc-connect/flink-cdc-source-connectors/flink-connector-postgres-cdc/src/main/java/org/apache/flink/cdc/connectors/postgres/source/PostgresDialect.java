@@ -35,6 +35,7 @@ import org.apache.flink.cdc.connectors.postgres.source.utils.CustomPostgresSchem
 import org.apache.flink.cdc.connectors.postgres.source.utils.TableDiscoveryUtils;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.PostgresObjectUtils;
 import io.debezium.connector.postgresql.PostgresSchema;
@@ -46,7 +47,6 @@ import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
 import io.debezium.relational.history.TableChanges.TableChange;
-import io.debezium.config.CommonConnectorConfig;
 import io.debezium.spi.topic.TopicNamingStrategy;
 
 import javax.annotation.Nullable;
@@ -111,8 +111,7 @@ public class PostgresDialect implements JdbcDataSourceDialect {
                             CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
             PostgresConnection.PostgresValueConverterBuilder valueConverterBuilder =
                     newPostgresValueConverterBuilder(pgConnectorConfig);
-            PostgresTaskContext taskContext =
-                    PostgresObjectUtils.newTaskContext(pgConnectorConfig);
+            PostgresTaskContext taskContext = PostgresObjectUtils.newTaskContext(pgConnectorConfig);
             PostgresSchema schema =
                     PostgresObjectUtils.newSchema(
                             jdbcConnection,

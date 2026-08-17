@@ -28,11 +28,11 @@ import org.apache.flink.cdc.connectors.mysql.source.utils.StatementUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.hooks.SnapshotPhaseHooks;
 
 import io.debezium.DebeziumException;
-import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlOffsetContext;
 import io.debezium.connector.mysql.MySqlPartition;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.connector.mysql.jdbc.MySqlValueConverters;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.metrics.SnapshotChangeEventSourceMetrics;
@@ -132,7 +132,8 @@ public class MySqlSnapshotSplitReadTask
             MySqlPartition partition,
             MySqlOffsetContext previousOffset)
             throws InterruptedException {
-        return execute(context, partition, previousOffset, getSnapshottingTask(partition, previousOffset));
+        return execute(
+                context, partition, previousOffset, getSnapshottingTask(partition, previousOffset));
     }
 
     @Override

@@ -23,10 +23,10 @@ import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.db2.Db2Connection;
 import io.debezium.connector.db2.Db2ConnectorConfig;
 import io.debezium.connector.db2.Db2DatabaseSchema;
-import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.db2.Db2TaskContext;
 import io.debezium.connector.db2.Db2ValueConverters;
 import io.debezium.connector.db2.Lsn;

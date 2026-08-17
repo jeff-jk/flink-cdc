@@ -32,6 +32,7 @@ import org.apache.flink.cdc.connectors.db2.source.utils.Db2Utils;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.base.ChangeEventQueue.Builder;
 import io.debezium.connector.db2.Db2Connection;
@@ -44,7 +45,6 @@ import io.debezium.connector.db2.Db2Partition;
 import io.debezium.connector.db2.Db2TaskContext;
 import io.debezium.connector.db2.SourceInfo;
 import io.debezium.data.Envelope.FieldName;
-import io.debezium.config.CommonConnectorConfig;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;

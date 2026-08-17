@@ -38,11 +38,11 @@ import java.util.Optional;
  * {@code OracleSourceFetchTaskContext#isRecordBetween} needs the ROWID of each streamed record to
  * decide whether it belongs to the snapshot split currently being backfilled.
  *
- * <p>Unlike the 1.9.8 shadow, the ROWID is no longer threaded through the constructor from
- * {@code AbstractLogMinerEventProcessor}. Debezium 3.x sets it on the offset context
- * ({@code getOffsetContext().setRowId(event.getRowIdAsString())}) immediately before constructing
- * this emitter, so it can simply be read back off the offset. That removes the need to shadow the
- * (now deleted) {@code AbstractLogMinerEventProcessor} entirely.
+ * <p>Unlike the 1.9.8 shadow, the ROWID is no longer threaded through the constructor from {@code
+ * AbstractLogMinerEventProcessor}. Debezium 3.x sets it on the offset context ({@code
+ * getOffsetContext().setRowId(event.getRowIdAsString())}) immediately before constructing this
+ * emitter, so it can simply be read back off the offset. That removes the need to shadow the (now
+ * deleted) {@code AbstractLogMinerEventProcessor} entirely.
  *
  * <p>The rest of this file is vanilla 3.6.1.Final.
  */

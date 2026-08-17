@@ -33,9 +33,9 @@ public class MySqlConnectionConfiguration extends BinlogConnectionConfiguration 
     private static final String JDBC_PROPERTY_CONNECTION_TIME_ZONE = "connectionTimeZone";
 
     /**
-     * Same as Debezium's {@code MySqlConnectionConfiguration.URL_PATTERN} but without the hard-coded
-     * property list — those are contributed by {@link #DEFAULT_JDBC_PROPERTIES} so that users can
-     * override any of them through {@code jdbc.properties.*}.
+     * Same as Debezium's {@code MySqlConnectionConfiguration.URL_PATTERN} but without the
+     * hard-coded property list — those are contributed by {@link #DEFAULT_JDBC_PROPERTIES} so that
+     * users can override any of them through {@code jdbc.properties.*}.
      */
     private static final String JDBC_URL_PATTERN =
             "${protocol}://${hostname}:${port}/?connectTimeout=${connectTimeout}";

@@ -5,15 +5,6 @@
  */
 package io.debezium.connector.mysql;
 
-import java.time.Instant;
-import java.time.temporal.ChronoUnit;
-import java.util.List;
-import java.util.function.Predicate;
-
-import org.apache.kafka.connect.source.SourceConnector;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import com.github.shyiko.mysql.binlog.GtidSet;
 import com.github.shyiko.mysql.binlog.event.AnnotateRowsEventData;
@@ -25,29 +16,37 @@ import com.github.shyiko.mysql.binlog.event.GtidTaggedEventData;
 import com.github.shyiko.mysql.binlog.event.MySqlGtid;
 import com.github.shyiko.mysql.binlog.event.RowsQueryEventData;
 import com.github.shyiko.mysql.binlog.network.SSLMode;
-
 import io.debezium.DebeziumException;
 import io.debezium.connector.binlog.BinlogConnectorConfig;
 import io.debezium.connector.binlog.BinlogStreamingChangeEventSource;
-import io.debezium.connector.mysql.util.ErrorMessageUtils;
 import io.debezium.connector.binlog.jdbc.BinlogConnectorConnection;
+import io.debezium.connector.mysql.util.ErrorMessageUtils;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.ChangeEventSource.ChangeEventSourceContext;
 import io.debezium.relational.TableId;
 import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
+import org.apache.kafka.connect.source.SourceConnector;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.function.Predicate;
 
 /**
  * Copied from flink-connector-mysql-cdc to be compatible with OceanBase Binlog Service.
  *
  * <p>Copied from Debezium project (3.6.1.Final) to enrich the error message raised on binlog client
- * failures via {@link ErrorMessageUtils#optimizeErrorMessage(String)} — see {@link #wrap(Throwable)}.
+ * failures via {@link ErrorMessageUtils#optimizeErrorMessage(String)} — see {@link
+ * #wrap(Throwable)}.
  *
  * <p>OceanBase-specific patch: {@code HEARTBEAT} events must not advance the restart-skip counter.
- * The OceanBase Binlog Service emits HEARTBEAT events that are <em>not</em> replayed when the client
- * reconnects at the same binlog position, so counting them in {@code restartEventsToSkip} would make
- * the connector skip that many real events after a restart. See {@link #handleEvent}.
+ * The OceanBase Binlog Service emits HEARTBEAT events that are <em>not</em> replayed when the
+ * client reconnects at the same binlog position, so counting them in {@code restartEventsToSkip}
+ * would make the connector skip that many real events after a restart. See {@link #handleEvent}.
  *
  * <p>Everything else is vanilla; the GTID alignment patch that used to live in this class moved to
  * {@code io.debezium.connector.mysql.jdbc.MySqlConnection#filterGtidSet}, which is where Debezium
@@ -55,24 +54,37 @@ import io.debezium.util.Clock;
  *
  * @author Jiri Pechanec
  */
-public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventSource<MySqlPartition, MySqlOffsetContext> {
+public class MySqlStreamingChangeEventSource
+        extends BinlogStreamingChangeEventSource<MySqlPartition, MySqlOffsetContext> {
 
-    private static final Logger LOGGER = LoggerFactory.getLogger(MySqlStreamingChangeEventSource.class);
+    private static final Logger LOGGER =
+            LoggerFactory.getLogger(MySqlStreamingChangeEventSource.class);
 
     private final MySqlConnectorConfig connectorConfig;
     private GtidSet gtidSet;
 
-    public MySqlStreamingChangeEventSource(MySqlConnectorConfig connectorConfig,
-                                           BinlogConnectorConnection connection,
-                                           EventDispatcher<MySqlPartition, TableId> dispatcher,
-                                           ErrorHandler errorHandler,
-                                           Clock clock,
-                                           MySqlTaskContext taskContext,
-                                           MySqlDatabaseSchema schema,
-                                           MySqlStreamingChangeEventSourceMetrics metrics,
-                                           SnapshotterService snapshotterService,
-                                           BinaryLogClient binaryLogClient) {
-        super(connectorConfig, connection, dispatcher, errorHandler, clock, taskContext, schema, metrics, snapshotterService, binaryLogClient);
+    public MySqlStreamingChangeEventSource(
+            MySqlConnectorConfig connectorConfig,
+            BinlogConnectorConnection connection,
+            EventDispatcher<MySqlPartition, TableId> dispatcher,
+            ErrorHandler errorHandler,
+            Clock clock,
+            MySqlTaskContext taskContext,
+            MySqlDatabaseSchema schema,
+            MySqlStreamingChangeEventSourceMetrics metrics,
+            SnapshotterService snapshotterService,
+            BinaryLogClient binaryLogClient) {
+        super(
+                connectorConfig,
+                connection,
+                dispatcher,
+                errorHandler,
+                clock,
+                taskContext,
+                schema,
+                metrics,
+                snapshotterService,
+                binaryLogClient);
         this.connectorConfig = connectorConfig;
     }
 
@@ -81,15 +93,13 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
         if (eventTimestamp == null || !isGtidModeEnabled()) {
             // Fallback to second resolution event timestamps
             eventTimestamp = Instant.ofEpochMilli(eventTs);
-        }
-        else if (isGtidEvent(event)) {
+        } else if (isGtidEvent(event)) {
             // Prefer higher resolution replication timestamps from MySQL 8 GTID events, if possible
             final long gtidEventTs = getOriginalCommitTimestamp(event);
             if (gtidEventTs != 0) {
                 // >= MySQL 8.0.1, prefer the higher resolution replication timestamp
                 eventTimestamp = Instant.EPOCH.plus(gtidEventTs, ChronoUnit.MICROS);
-            }
-            else {
+            } else {
                 // Fallback to second resolution event timestamps
                 eventTimestamp = Instant.ofEpochMilli(eventTs);
             }
@@ -97,15 +107,16 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
     }
 
     /**
-     * Handle the supplied event with a {@link GtidEventData} or {@link GtidTaggedEventData} that signals the beginning of a GTID transaction.
-     * We don't yet know whether this transaction contains any events we're interested in, but we have to record
-     * it so that we know the position of this event and know we've processed the binlog to this point.
-     * <p>
-     * Note that this captures the current GTID and complete GTID set, regardless of whether the connector is
-     * {@link MySqlConnectorConfig#getGtidSourceFilter() filtering} the GTID set upon connection. We do this because
-     * we actually want to capture all GTID set values found in the binlog, whether or not we process them.
-     * However, only when we connect do we actually want to pass to MySQL only those GTID ranges that are applicable
-     * per the configuration.
+     * Handle the supplied event with a {@link GtidEventData} or {@link GtidTaggedEventData} that
+     * signals the beginning of a GTID transaction. We don't yet know whether this transaction
+     * contains any events we're interested in, but we have to record it so that we know the
+     * position of this event and know we've processed the binlog to this point.
+     *
+     * <p>Note that this captures the current GTID and complete GTID set, regardless of whether the
+     * connector is {@link MySqlConnectorConfig#getGtidSourceFilter() filtering} the GTID set upon
+     * connection. We do this because we actually want to capture all GTID set values found in the
+     * binlog, whether or not we process them. However, only when we connect do we actually want to
+     * pass to MySQL only those GTID ranges that are applicable per the configuration.
      *
      * @param partition the partition; never null
      * @param offsetContext the offset context; never null
@@ -113,8 +124,11 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
      * @param gtidSourceFilter the GTID source filter
      */
     @Override
-    protected void handleGtidEvent(MySqlPartition partition, MySqlOffsetContext offsetContext, Event event,
-                                   Predicate<String> gtidSourceFilter) {
+    protected void handleGtidEvent(
+            MySqlPartition partition,
+            MySqlOffsetContext offsetContext,
+            Event event,
+            Predicate<String> gtidSourceFilter) {
         LOGGER.debug("GTID transaction: {}", event);
         final MySqlGtid mySqlGtid = getGtid(event);
         String gtid = mySqlGtid.toString();
@@ -131,8 +145,8 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
     }
 
     /**
-     * Handle the supplied event with an {@link RowsQueryEventData} or {@link AnnotateRowsEventData} by
-     * recording the original SQL query that generated the event.
+     * Handle the supplied event with an {@link RowsQueryEventData} or {@link AnnotateRowsEventData}
+     * by recording the original SQL query that generated the event.
      *
      * @param event the database change data event to be processed; may not be null
      */
@@ -147,7 +161,10 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
 
     @Override
     public void init(MySqlOffsetContext offsetContext) {
-        setEffectiveOffsetContext(offsetContext != null ? offsetContext : MySqlOffsetContext.initial(connectorConfig));
+        setEffectiveOffsetContext(
+                offsetContext != null
+                        ? offsetContext
+                        : MySqlOffsetContext.initial(connectorConfig));
     }
 
     @Override
@@ -205,7 +222,8 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
         if (eventData instanceof GtidTaggedEventData) {
             return ((GtidTaggedEventData) eventData).getOriginalCommitTimestamp();
         }
-        throw new IllegalArgumentException("Unexpected GTID event data type: " + eventData.getClass());
+        throw new IllegalArgumentException(
+                "Unexpected GTID event data type: " + eventData.getClass());
     }
 
     private MySqlGtid getGtid(Event event) {
@@ -216,9 +234,9 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
         if (eventData instanceof GtidTaggedEventData) {
             return ((GtidTaggedEventData) eventData).getMySqlGtid();
         }
-        throw new IllegalArgumentException("Unexpected GTID event data type: " + eventData.getClass());
+        throw new IllegalArgumentException(
+                "Unexpected GTID event data type: " + eventData.getClass());
     }
-
 
     /**
      * OceanBase patch (was: "Skip HeartBeat event for OceanBase Binlog Service" in the 1.9.8-based
@@ -228,11 +246,12 @@ public class MySqlStreamingChangeEventSource extends BinlogStreamingChangeEventS
      * <p>Debezium 3.6's {@link BinlogStreamingChangeEventSource#handleEvent} is a single monolithic
      * method whose collaborators ({@code eventHandlers}, {@code errorHandler}, {@code
      * eventDispatcher}, {@code initialEventsToSkip}, {@code skipEvent}, {@code lastOffset}) are all
-     * private, so the body cannot be re-implemented here. Instead we delegate to super and then undo
-     * the one side effect we do not want: {@code offsetContext.completeEvent()} increments {@code
-     * restartEventsToSkip}. Snapshotting the skip counters around the super call and restoring them
-     * afterwards is equivalent to never having called {@code completeEvent()} for this event —
-     * {@code handleServerHeartbeat} itself only dispatches a heartbeat and touches no other state.
+     * private, so the body cannot be re-implemented here. Instead we delegate to super and then
+     * undo the one side effect we do not want: {@code offsetContext.completeEvent()} increments
+     * {@code restartEventsToSkip}. Snapshotting the skip counters around the super call and
+     * restoring them afterwards is equivalent to never having called {@code completeEvent()} for
+     * this event — {@code handleServerHeartbeat} itself only dispatches a heartbeat and touches no
+     * other state.
      */
     @Override
     protected void handleEvent(

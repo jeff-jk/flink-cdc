@@ -42,8 +42,8 @@ public class MySqlConnection extends BinlogConnectorConnection {
     public static final String BINARY_LOG_STATUS_STATEMENT = "SHOW BINARY LOG STATUS";
 
     /**
-     * Flink-only: Debezium removed {@code gtid.new.channel.position} in 3.x, but the Flink connector
-     * still supports both behaviors. Read directly from the connector configuration.
+     * Flink-only: Debezium removed {@code gtid.new.channel.position} in 3.x, but the Flink
+     * connector still supports both behaviors. Read directly from the connector configuration.
      */
     public static final String GTID_NEW_CHANNEL_POSITION_PROPERTY = "gtid.new.channel.position";
 
@@ -80,11 +80,14 @@ public class MySqlConnection extends BinlogConnectorConnection {
             return BINARY_LOG_STATUS_STATEMENT;
         } catch (SQLException e) {
             if (isNetworkError(e)) {
-                throw new DebeziumException("Failed to establish connection with the database: ", e);
+                throw new DebeziumException(
+                        "Failed to establish connection with the database: ", e);
             }
 
             try {
-                String version = queryAndMap("SELECT VERSION()", rs -> rs.next() ? rs.getString(1) : "unknown");
+                String version =
+                        queryAndMap(
+                                "SELECT VERSION()", rs -> rs.next() ? rs.getString(1) : "unknown");
 
                 String[] parts = version.split("\\.");
                 if (parts.length < 2) {
@@ -266,7 +269,9 @@ public class MySqlConnection extends BinlogConnectorConnection {
         if (!newChannelPositionLatest) {
             LOGGER.info("Using first available positions for new GTID channels");
             final MySqlGtidSet relevantAvailableServerGtidSet =
-                    (gtidSourceFilter != null) ? availableSet.retainAll(gtidSourceFilter) : availableSet;
+                    (gtidSourceFilter != null)
+                            ? availableSet.retainAll(gtidSourceFilter)
+                            : availableSet;
             LOGGER.info(
                     "Relevant GTID set available on server: {}", relevantAvailableServerGtidSet);
             mergedGtidSet =

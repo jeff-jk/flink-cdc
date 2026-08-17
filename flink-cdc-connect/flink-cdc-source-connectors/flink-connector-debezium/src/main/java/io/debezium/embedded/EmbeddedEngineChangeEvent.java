@@ -5,13 +5,12 @@
  */
 package io.debezium.embedded;
 
-import java.util.List;
-
-import org.apache.kafka.connect.source.SourceRecord;
-
 import io.debezium.engine.ChangeEvent;
 import io.debezium.engine.Header;
 import io.debezium.engine.RecordChangeEvent;
+import org.apache.kafka.connect.source.SourceRecord;
+
+import java.util.List;
 
 public class EmbeddedEngineChangeEvent<K, V, H> implements ChangeEvent<K, V>, RecordChangeEvent<V> {
 
@@ -22,7 +21,8 @@ public class EmbeddedEngineChangeEvent<K, V, H> implements ChangeEvent<K, V>, Re
 
     // Copied from Flink CDC: constructor widened to public so Flink's DebeziumChangeConsumer can
     // synthesize commit marker events.
-    public EmbeddedEngineChangeEvent(K key, V value, List<Header<H>> headers, SourceRecord sourceRecord) {
+    public EmbeddedEngineChangeEvent(
+            K key, V value, List<Header<H>> headers, SourceRecord sourceRecord) {
         this.key = key;
         this.value = value;
         this.headers = headers;
@@ -66,6 +66,12 @@ public class EmbeddedEngineChangeEvent<K, V, H> implements ChangeEvent<K, V>, Re
 
     @Override
     public String toString() {
-        return "EmbeddedEngineChangeEvent [key=" + key + ", value=" + value + ", sourceRecord=" + sourceRecord + "]";
+        return "EmbeddedEngineChangeEvent [key="
+                + key
+                + ", value="
+                + value
+                + ", sourceRecord="
+                + sourceRecord
+                + "]";
     }
 }

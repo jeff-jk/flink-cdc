@@ -19,10 +19,10 @@ package org.apache.flink.cdc.debezium.internal;
 
 import io.debezium.config.Configuration;
 import io.debezium.relational.history.AbstractSchemaHistory;
-import io.debezium.relational.history.SchemaHistoryException;
-import io.debezium.relational.history.SchemaHistoryListener;
 import io.debezium.relational.history.HistoryRecord;
 import io.debezium.relational.history.HistoryRecordComparator;
+import io.debezium.relational.history.SchemaHistoryException;
+import io.debezium.relational.history.SchemaHistoryListener;
 
 import java.util.Collection;
 import java.util.concurrent.ConcurrentLinkedQueue;

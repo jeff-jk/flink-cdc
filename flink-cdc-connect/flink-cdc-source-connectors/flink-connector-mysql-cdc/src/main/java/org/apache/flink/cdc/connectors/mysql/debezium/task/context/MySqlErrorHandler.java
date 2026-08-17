@@ -104,8 +104,8 @@ public class MySqlErrorHandler extends ErrorHandler {
      * error between 1.9 and 3.x:
      *
      * <ul>
-     *   <li>1.9: {@code ConnectException("... internal schema representation is probably out of sync
-     *       with real database schema")}
+     *   <li>1.9: {@code ConnectException("... internal schema representation is probably out of
+     *       sync with real database schema")}
      *   <li>3.6: {@code DebeziumException("Error processing row in <table>, internal schema size N,
      *       but row size M , restart connector with schema recovery mode.")} — thrown from {@code
      *       BinlogStreamingChangeEventSource#validateChangeEventWithTable}
