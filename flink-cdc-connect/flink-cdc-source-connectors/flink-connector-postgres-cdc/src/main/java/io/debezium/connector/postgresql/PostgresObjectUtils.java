@@ -20,12 +20,22 @@ package io.debezium.connector.postgresql;
 import org.apache.flink.cdc.connectors.postgres.source.schema.RelationAwarePostgresSchema;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.bean.StandardBeanNames;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.ReplicationConnection;
 import io.debezium.connector.postgresql.spi.SlotState;
+import io.debezium.pipeline.spi.ChangeRecordEmitter;
+import io.debezium.pipeline.spi.Partition;
+import io.debezium.processors.PostProcessorRegistryServiceProvider;
 import io.debezium.relational.TableId;
 import io.debezium.relational.history.TableChanges;
-import io.debezium.schema.TopicSelector;
+import io.debezium.schema.DataCollectionSchema;
+import io.debezium.service.spi.ServiceRegistry;
+import io.debezium.snapshot.SnapshotLockProvider;
+import io.debezium.snapshot.SnapshotQueryProvider;
+import io.debezium.snapshot.SnapshotterServiceProvider;
+import io.debezium.spi.schema.DataCollectionId;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
 import org.slf4j.Logger;
@@ -35,6 +45,7 @@ import java.nio.charset.StandardCharsets;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.util.Collection;
+import java.util.Optional;
 
 /**
  * A factory for creating various Debezium objects
@@ -48,16 +59,14 @@ public class PostgresObjectUtils {
     public static RelationAwarePostgresSchema newSchema(
             PostgresConnection connection,
             PostgresConnectorConfig config,
-            TypeRegistry typeRegistry,
-            TopicSelector<TableId> topicSelector,
+            TopicNamingStrategy<TableId> topicNamingStrategy,
             PostgresValueConverter valueConverter)
             throws SQLException {
         RelationAwarePostgresSchema schema =
                 new RelationAwarePostgresSchema(
                         config,
-                        typeRegistry,
                         connection.getDefaultValueConverter(),
-                        topicSelector,
+                        topicNamingStrategy,
                         valueConverter);
         schema.refresh(connection, false);
         return schema;
@@ -66,17 +75,15 @@ public class PostgresObjectUtils {
     public static RelationAwarePostgresSchema newSchema(
             PostgresConnection connection,
             PostgresConnectorConfig config,
-            TypeRegistry typeRegistry,
-            TopicSelector<TableId> topicSelector,
+            TopicNamingStrategy<TableId> topicNamingStrategy,
             PostgresValueConverter valueConverter,
             Collection<TableChanges.TableChange> tableChanges)
             throws SQLException {
         RelationAwarePostgresSchema schema =
                 new RelationAwarePostgresSchema(
                         config,
-                        typeRegistry,
                         connection.getDefaultValueConverter(),
-                        topicSelector,
+                        topicNamingStrategy,
                         valueConverter);
         tableChanges.forEach(tableChange -> schema.buildAndRegisterSchema(tableChange.getTable()));
         return schema;
@@ -85,12 +92,43 @@ public class PostgresObjectUtils {
     public static PostgresTaskContext newTaskContext(
             PostgresConnectorConfig connectorConfig,
             PostgresSchema schema,
-            TopicSelector<TableId> topicSelector) {
-        return new PostgresTaskContext(connectorConfig, schema, topicSelector);
+            TopicNamingStrategy<TableId> topicNamingStrategy) {
+        return new PostgresTaskContext(connectorConfig, schema, topicNamingStrategy);
+    }
+
+    /**
+     * Registers the Debezium service providers on the config's {@link ServiceRegistry}, mirroring
+     * what {@code BaseSourceTask#registerServiceProviders} does for the Kafka Connect runtime.
+     * Debezium 2.7 already resolves the Snapshotter and the post-processor registry through this
+     * registry, so the bootstrap is needed here exactly as it is on 3.x. The three 3.x-only
+     * providers (DebeziumHeaderProducer, CustomConverter, QueueProvider) do not exist at 2.7.4.
+     */
+    public static void registerServiceProviders(PostgresConnectorConfig config) {
+        // The SnapshotterServiceProvider (and custom snapshotters) resolve the connector config
+        // through the bean registry; BaseSourceTask registers these beans in the Kafka Connect
+        // runtime, so mirror the minimum set here.
+        config.getBeanRegistry().add(StandardBeanNames.CONFIGURATION, config.getConfig());
+        config.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, config);
+        ServiceRegistry registry = config.getServiceRegistry();
+        registry.registerServiceProvider(new PostProcessorRegistryServiceProvider());
+        registry.registerServiceProvider(new SnapshotLockProvider());
+        registry.registerServiceProvider(new SnapshotQueryProvider());
+        registry.registerServiceProvider(new SnapshotterServiceProvider());
     }
 
     public static PostgresEventMetadataProvider newEventMetadataProvider() {
         return new PostgresEventMetadataProvider();
+    }
+
+    /**
+     * Public bridge to the package-private {@code PostgresChangeRecordEmitter#updateSchema}, used
+     * as the {@code InconsistentSchemaHandler} by Flink's dispatcher.
+     */
+    public static Optional<DataCollectionSchema> updateSchema(
+            Partition partition,
+            DataCollectionId tableId,
+            ChangeRecordEmitter<PostgresPartition> changeRecordEmitter) {
+        return PostgresChangeRecordEmitter.updateSchema(partition, tableId, changeRecordEmitter);
     }
 
     /**
@@ -127,7 +165,7 @@ public class PostgresObjectUtils {
         while (retryCount <= maxRetries) {
             try {
                 LOGGER.info("Creating a new replication connection for {}", taskContext);
-                return taskContext.createReplicationConnection(doSnapshot, postgresConnection);
+                return taskContext.createReplicationConnection(postgresConnection);
             } catch (SQLException ex) {
                 retryCount++;
                 if (retryCount > maxRetries) {

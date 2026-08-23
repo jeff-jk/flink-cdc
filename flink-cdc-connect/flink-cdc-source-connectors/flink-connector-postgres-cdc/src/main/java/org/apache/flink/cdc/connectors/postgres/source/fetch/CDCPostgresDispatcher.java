@@ -28,7 +28,8 @@ import org.apache.flink.cdc.connectors.postgres.source.schema.SchemaDispatcher;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.PostgresEventDispatcher;
-import io.debezium.heartbeat.HeartbeatFactory;
+import io.debezium.connector.postgresql.PostgresObjectUtils;
+import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.source.spi.EventMetadataProvider;
 import io.debezium.pipeline.spi.ChangeEventCreator;
@@ -36,8 +37,8 @@ import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.schema.DataCollectionFilters;
 import io.debezium.schema.DatabaseSchema;
-import io.debezium.schema.TopicSelector;
-import io.debezium.util.SchemaNameAdjuster;
+import io.debezium.schema.SchemaNameAdjuster;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import java.util.Map;
@@ -50,25 +51,27 @@ public class CDCPostgresDispatcher extends PostgresEventDispatcher<TableId>
 
     public CDCPostgresDispatcher(
             PostgresConnectorConfig connectorConfig,
-            TopicSelector topicSelector,
+            TopicNamingStrategy<TableId> topicNamingStrategy,
             DatabaseSchema schema,
             ChangeEventQueue queue,
             DataCollectionFilters.DataCollectionFilter filter,
             ChangeEventCreator changeEventCreator,
             EventMetadataProvider metadataProvider,
-            HeartbeatFactory heartbeatFactory,
+            Heartbeat heartbeat,
             SchemaNameAdjuster schemaNameAdjuster) {
         super(
                 connectorConfig,
-                topicSelector,
+                topicNamingStrategy,
                 schema,
                 queue,
                 filter,
                 changeEventCreator,
+                PostgresObjectUtils::updateSchema,
                 metadataProvider,
-                heartbeatFactory,
-                schemaNameAdjuster);
-        this.topic = topicSelector.getPrimaryTopic();
+                heartbeat,
+                schemaNameAdjuster,
+                null);
+        this.topic = topicNamingStrategy.schemaChangeTopic();
         this.queue = queue;
     }
 

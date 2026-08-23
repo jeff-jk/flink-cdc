@@ -73,6 +73,16 @@ limitations under the License.
             <!-- fix CVE-2022-26520 https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-26520  -->
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
+            <!-- Debezium 2.7.4 declares version.postgresql.driver=42.6.1, so upstream's
+                 42.7.3 satisfies it. Do not raise this without first checking
+                 PgDatabaseMetaData#getTables: 42.7.3 selects "NULL AS TABLE_CAT" while
+                 42.7.11 selects "current_database() AS quoted TABLE_CAT". Debezium's
+                 JdbcConnection#readTableNames / #readSchema build every TableId as
+                 new TableId(rs.getString(1), rs.getString(2), rs.getString(3)) and never
+                 route through the createTableId hook, so a non-null TABLE_CAT yields
+                 catalog-qualified ids ("db.schema.table"). This connector's schema
+                 registration and lookup assume "schema.table", so that breaks table
+                 discovery and every snapshot-split schema lookup. -->
             <version>42.7.3</version>
         </dependency>
 
@@ -85,6 +95,8 @@ limitations under the License.
             <scope>test</scope>
         </dependency>
 
+        <!-- Debezium 2.7 still publishes a debezium-core test-jar; the 3.x
+             replaces the old debezium-core test-jar. -->
         <dependency>
             <groupId>io.debezium</groupId>
             <artifactId>debezium-core</artifactId>
