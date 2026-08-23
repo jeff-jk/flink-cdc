@@ -142,7 +142,7 @@ pipeline:
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
       <td>将 Debezium 的属性传递给 Debezium 嵌入式引擎，该引擎用于从 Oracle 服务器捕获数据更改。
-          例如: <code>'debezium.snapshot.mode' = 'never'</code>.
+          例如: <code>'debezium.snapshot.mode' = 'no_data'</code>.
           查看更多关于 <a href="https://debezium.io/documentation/reference/1.9/connectors/oracle.html#oracle-connector-properties"> Debezium 的  Oracle 连接器属性</a></td> 
     </tr>
     <tr>
