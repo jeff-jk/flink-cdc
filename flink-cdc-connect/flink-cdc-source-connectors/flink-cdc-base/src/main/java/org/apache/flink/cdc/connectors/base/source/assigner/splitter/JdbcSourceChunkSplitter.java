@@ -286,9 +286,7 @@ public abstract class JdbcSourceChunkSplitter implements ChunkSplitter {
     protected Object[] queryMinMax(JdbcConnection jdbc, TableId tableId, Column splitColumn)
             throws SQLException {
         return JdbcChunkUtils.queryMinMax(
-                jdbc,
-                jdbc.quotedTableIdString(tableId),
-                jdbc.quotedColumnIdString(splitColumn.name()));
+                jdbc, jdbc.quotedTableIdString(tableId), jdbc.quoteIdentifier(splitColumn.name()));
     }
 
     /**
@@ -308,7 +306,7 @@ public abstract class JdbcSourceChunkSplitter implements ChunkSplitter {
         return JdbcChunkUtils.queryMin(
                 jdbc,
                 jdbc.quotedTableIdString(tableId),
-                jdbc.quotedColumnIdString(splitColumn.name()),
+                jdbc.quoteIdentifier(splitColumn.name()),
                 excludedLowerBound);
     }
 

@@ -17,6 +17,8 @@
 
 package org.apache.flink.cdc.debezium.table;
 
+import org.apache.flink.cdc.debezium.utils.DebeziumPropertiesValidator;
+
 import java.util.Map;
 import java.util.Properties;
 
@@ -35,6 +37,12 @@ public class DebeziumOptions {
                                 final String value = properties.get(key);
                                 final String subKey =
                                         key.substring((DEBEZIUM_OPTIONS_PREFIX).length());
+                                // Reject keys Debezium 3.x would silently ignore. Only the key is
+                                // checked here: which connector these options are destined for is
+                                // not known yet, and a removed snapshot.mode value that one
+                                // connector still declares must not be rejected on its behalf. The
+                                // value is validated downstream, where connector.class is set.
+                                DebeziumPropertiesValidator.validateKey(subKey);
                                 debeziumProperties.put(subKey, value);
                             });
         }

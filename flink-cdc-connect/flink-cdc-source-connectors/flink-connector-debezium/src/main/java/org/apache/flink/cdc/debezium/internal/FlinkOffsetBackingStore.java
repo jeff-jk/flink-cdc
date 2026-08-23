@@ -19,11 +19,11 @@ package org.apache.flink.cdc.debezium.internal;
 
 import org.apache.flink.cdc.debezium.DebeziumSourceFunction;
 
-import io.debezium.embedded.EmbeddedEngine;
-import io.debezium.engine.DebeziumEngine;
+import io.debezium.embedded.EmbeddedEngineConfig;
 import org.apache.kafka.common.utils.ThreadUtils;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.apache.kafka.connect.json.JsonConverter;
+import org.apache.kafka.connect.json.JsonConverterConfig;
 import org.apache.kafka.connect.runtime.WorkerConfig;
 import org.apache.kafka.connect.storage.Converter;
 import org.apache.kafka.connect.storage.OffsetBackingStore;
@@ -32,12 +32,17 @@ import org.apache.kafka.connect.util.Callback;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import javax.annotation.Nullable;
+
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Collection;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -48,19 +53,60 @@ import java.util.concurrent.TimeoutException;
 /**
  * A implementation of {@link OffsetBackingStore} backed on Flink's state mechanism.
  *
- * <p>The {@link #OFFSET_STATE_VALUE} in the {@link WorkerConfig} is the raw position and offset
- * data in JSON format. It is set into the config when recovery from failover by {@link
- * DebeziumSourceFunction} before startup the {@link DebeziumEngine}. If it is not a restoration,
- * the {@link #OFFSET_STATE_VALUE} is empty. {@link DebeziumEngine} relies on the {@link
- * OffsetBackingStore} for failover recovery.
+ * <p>Under Debezium 1.9 the raw position and offset data was handed over as a JSON string in a
+ * custom {@link WorkerConfig} property. Debezium 3.x's {@code AsyncEmbeddedEngine} builds that
+ * config from the engine's <em>declared</em> fields only ({@code
+ * config.asMap(AsyncEngineConfig.ALL_FIELDS)}), so a custom property no longer survives the trip
+ * into {@link #configure(WorkerConfig)}. The state is therefore handed over through {@link
+ * #registerOffsetState(String, String)}, keyed by the engine name — a declared field, and the one
+ * value that both sides can agree on.
+ *
+ * <p>{@link DebeziumSourceFunction} makes that key unique per engine <em>instance</em> (see {@code
+ * DebeziumSourceFunction#run}), not per job, so that two engines alive in the same TaskManager JVM
+ * — a restore overlapping a lingering previous attempt, or two jobs restored from one savepoint —
+ * cannot consume each other's entry. Every run registers exactly one entry, including a clean
+ * start, so that a missing entry is a bug and can be reported as one rather than being
+ * indistinguishable from "no offset to restore" (which Debezium would answer with a full
+ * re-snapshot).
  *
  * @see DebeziumSourceFunction
  */
 public class FlinkOffsetBackingStore implements OffsetBackingStore {
     private static final Logger LOG = LoggerFactory.getLogger(FlinkOffsetBackingStore.class);
 
-    public static final String OFFSET_STATE_VALUE = "offset.storage.flink.state.value";
     public static final int FLUSH_TIMEOUT_SECONDS = 10;
+
+    /** Registered for an engine that starts from a clean state, i.e. with nothing to restore. */
+    private static final String NO_RESTORED_STATE = "";
+
+    /**
+     * The offset state each live engine should start from, keyed by engine name. Written by {@link
+     * DebeziumSourceFunction} before the engine starts, consumed once by {@link
+     * #configure(WorkerConfig)}, and removed again by {@link
+     * DebeziumSourceFunction#cancel()}/{@code close()} for engines that never got that far.
+     */
+    private static final Map<String, String> RESTORED_OFFSET_STATES = new ConcurrentHashMap<>();
+
+    /**
+     * Registers the serialized offset state the named engine must start from. Every engine must
+     * register, passing {@code null} when there is nothing to restore.
+     *
+     * @param engineName the value of the engine's {@code name} property, unique per engine instance
+     * @param stateJson the serialized {@link DebeziumOffset}, or {@code null} for a clean start
+     */
+    public static void registerOffsetState(String engineName, @Nullable String stateJson) {
+        RESTORED_OFFSET_STATES.put(engineName, stateJson == null ? NO_RESTORED_STATE : stateJson);
+    }
+
+    /**
+     * Drops the entry for an engine that will never be configured, e.g. one cancelled between
+     * registration and start. Mirrors {@code DatabaseHistoryUtil#removeHistory}.
+     */
+    public static void unregisterOffsetState(String engineName) {
+        if (engineName != null) {
+            RESTORED_OFFSET_STATES.remove(engineName);
+        }
+    }
 
     protected Map<ByteBuffer, ByteBuffer> data = new HashMap<>();
     protected ExecutorService executor;
@@ -72,12 +118,25 @@ public class FlinkOffsetBackingStore implements OffsetBackingStore {
         start();
 
         Map<String, ?> conf = config.originals();
-        if (!conf.containsKey(OFFSET_STATE_VALUE)) {
-            // a normal startup from clean state, not need to initialize the offset
+        String engineName = (String) conf.get(EmbeddedEngineConfig.ENGINE_NAME.name());
+        String stateJson = RESTORED_OFFSET_STATES.remove(engineName);
+        if (stateJson == null) {
+            // Not "nothing to restore" -- DebeziumSourceFunction registers an entry for every
+            // engine it starts, clean ones included. Falling through silently here would leave the
+            // store empty, which Debezium reads as "no offset exists" and answers with a full
+            // re-snapshot, duplicating every row that was already emitted.
+            throw new IllegalStateException(
+                    "No offset state was registered for Debezium engine '"
+                            + engineName
+                            + "'. This is a Flink CDC bug: the engine name used to hand the "
+                            + "restored offset over to the offset store no longer matches the one "
+                            + "the engine was started with.");
+        }
+        if (NO_RESTORED_STATE.equals(stateJson)) {
+            // a normal startup from clean state, no need to initialize the offset
             return;
         }
 
-        String stateJson = (String) conf.get(OFFSET_STATE_VALUE);
         DebeziumOffsetSerializer serializer = new DebeziumOffsetSerializer();
         DebeziumOffset debeziumOffset;
         try {
@@ -87,13 +146,15 @@ public class FlinkOffsetBackingStore implements OffsetBackingStore {
             throw new RuntimeException(e);
         }
 
-        String engineName = (String) conf.get(EmbeddedEngine.ENGINE_NAME.name());
+        // Must match AsyncEmbeddedEngine's offset converters exactly (schemas disabled for both
+        // key and value), otherwise the serialized partition keys written here will not match the
+        // keys the engine's OffsetStorageReader looks up.
         Converter keyConverter = new JsonConverter();
         Converter valueConverter = new JsonConverter();
-        keyConverter.configure(config.originals(), true);
-        Map<String, Object> valueConfigs = new HashMap<>(conf);
-        valueConfigs.put("schemas.enable", false);
-        valueConverter.configure(valueConfigs, true);
+        Map<String, Object> converterConfig =
+                Collections.singletonMap(JsonConverterConfig.SCHEMAS_ENABLE_CONFIG, "false");
+        keyConverter.configure(converterConfig, true);
+        valueConverter.configure(converterConfig, false);
         OffsetStorageWriter offsetWriter =
                 new OffsetStorageWriter(
                         this,
@@ -174,6 +235,13 @@ public class FlinkOffsetBackingStore implements OffsetBackingStore {
             }
             executor = null;
         }
+    }
+
+    // Kafka Connect 4.x: new API used by the Connect REST layer to enumerate partitions of a
+    // connector; the embedded engine does not rely on it, so an empty set is sufficient.
+    @Override
+    public Set<Map<String, Object>> connectorPartitions(String connectorName) {
+        return Collections.emptySet();
     }
 
     @Override
