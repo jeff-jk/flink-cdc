@@ -21,9 +21,11 @@ import org.apache.flink.cdc.common.annotation.Internal;
 import org.apache.flink.cdc.connectors.mysql.debezium.EmbeddedFlinkDatabaseHistory;
 import org.apache.flink.cdc.connectors.mysql.source.MySqlSource;
 import org.apache.flink.cdc.connectors.mysql.table.StartupOptions;
+import org.apache.flink.cdc.debezium.utils.DebeziumPropertiesValidator;
 import org.apache.flink.table.catalog.ObjectPath;
 
 import io.debezium.config.CommonConnectorConfig;
+import io.debezium.connector.mysql.MySqlConnector;
 
 import java.io.Serializable;
 import java.time.Duration;
@@ -277,6 +279,9 @@ public class MySqlSourceConfigFactory implements Serializable {
 
     /** The Debezium MySQL connector properties. For example, "snapshot.mode". */
     public MySqlSourceConfigFactory debeziumProperties(Properties properties) {
+        // fail fast on properties that Debezium 2.x would silently ignore or reinterpret. MySQL's
+        // incremental source does not extend JdbcSourceConfigFactory, so it needs its own call.
+        DebeziumPropertiesValidator.validate(properties);
         this.dbzProperties = properties;
         return this;
     }
@@ -352,26 +357,44 @@ public class MySqlSourceConfigFactory implements Serializable {
         return createConfig(subtaskId, "mysql_binlog_source");
     }
 
+    /**
+     * Mirrors Debezium 1.9's {@code MySqlConnectorConfig#randomServerId}, which Debezium 2.x
+     * removed along with the default value of {@code database.server.id}.
+     */
+    private static int randomServerId() {
+        int lowestServerId = 5400;
+        int highestServerId = 6400;
+        return lowestServerId + new java.util.Random().nextInt(highestServerId - lowestServerId);
+    }
+
     /** Creates a new {@link MySqlSourceConfig} for the given subtask {@code subtaskId}. */
     public MySqlSourceConfig createConfig(int subtaskId, String serverName) {
         checkSupportCheckpointsAfterTasksFinished(closeIdleReaders);
         Properties props = new Properties();
-        props.setProperty("database.server.name", serverName);
+        // Debezium 2.x resolves connector-specific services (SnapshotQuery/SnapshotLock/...)
+        // through io.debezium.discriminator.ConnectorDiscriminator, which reads "connector.class".
+        props.setProperty("connector.class", MySqlConnector.class.getCanonicalName());
+        props.setProperty("topic.prefix", serverName);
         props.setProperty("database.hostname", checkNotNull(hostname));
         props.setProperty("database.user", checkNotNull(username));
         props.setProperty("database.password", checkNotNull(password));
         props.setProperty("database.port", String.valueOf(port));
         props.setProperty("database.fetchSize", String.valueOf(fetchSize));
         props.setProperty("database.responseBuffering", "adaptive");
-        props.setProperty("database.serverTimezone", serverTimeZone);
+        props.setProperty("database.connectionTimeZone", serverTimeZone);
         // database history
         props.setProperty(
-                "database.history", EmbeddedFlinkDatabaseHistory.class.getCanonicalName());
+                "schema.history.internal", EmbeddedFlinkDatabaseHistory.class.getCanonicalName());
         props.setProperty(
-                "database.history.instance.name", UUID.randomUUID().toString() + "_" + subtaskId);
-        props.setProperty("database.history.skip.unparseable.ddl", String.valueOf(true));
-        props.setProperty("database.history.refer.ddl", String.valueOf(true));
+                "schema.history.internal.instance.name",
+                UUID.randomUUID().toString() + "_" + subtaskId);
+        props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
+        props.setProperty("schema.history.internal.refer.ddl", String.valueOf(true));
         props.setProperty("connect.timeout.ms", String.valueOf(connectTimeout.toMillis()));
+        // Debezium 2.x builds the JDBC configuration from configuration.subset("database.", true),
+        // which drops the unprefixed connect.timeout.ms, so the JDBC url's ${connectTimeout} would
+        // fall back to the 30s default. Provide the prefixed key as well.
+        props.setProperty("database.connect.timeout.ms", String.valueOf(connectTimeout.toMillis()));
         // the underlying debezium reader should always capture the schema changes and forward them.
         // Note: the includeSchemaChanges parameter is used to control emitting the schema record,
         // only DataStream API program need to emit the schema record, the Table API need not
@@ -393,6 +416,12 @@ public class MySqlSourceConfigFactory implements Serializable {
         if (serverIdRange != null) {
             int serverId = serverIdRange.getServerId(subtaskId);
             props.setProperty("database.server.id", String.valueOf(serverId));
+        } else {
+            // Debezium 2.x dropped the random default of 'database.server.id' (1.9's
+            // MySqlConnectorConfig.SERVER_ID had
+            // .withDefault(MySqlConnectorConfig::randomServerId))
+            // and BinlogConnectorConfig#getServerId now throws on a missing value.
+            props.setProperty("database.server.id", String.valueOf(randomServerId()));
         }
         if (databaseList != null) {
             props.setProperty("database.include.list", String.join(",", databaseList));
@@ -401,7 +430,7 @@ public class MySqlSourceConfigFactory implements Serializable {
             props.setProperty("table.include.list", String.join(",", tableList));
         }
         if (serverTimeZone != null) {
-            props.setProperty("database.serverTimezone", serverTimeZone);
+            props.setProperty("database.connectionTimeZone", serverTimeZone);
         }
 
         // override the user-defined debezium properties

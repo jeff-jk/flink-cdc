@@ -178,8 +178,7 @@ public class MySqlSnapshotSplitAssigner implements MySqlSplitAssigner {
         this.isTableIdCaseSensitive = isTableIdCaseSensitive;
         this.chunkSplitter =
                 createChunkSplitter(sourceConfig, isTableIdCaseSensitive, chunkSplitterState);
-        this.partition =
-                new MySqlPartition(sourceConfig.getMySqlConnectorConfig().getLogicalName());
+        this.partition = DebeziumUtils.createMySqlPartition(sourceConfig);
         this.enumeratorContext = enumeratorContext;
     }
 

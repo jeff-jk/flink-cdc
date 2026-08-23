@@ -261,6 +261,17 @@ class PendingSplitsStateSerializerTest {
         }
 
         @Override
+        public io.debezium.relational.Attribute attributeWithName(String name) {
+            // Debezium 2.x added table attributes; not needed by these tests.
+            return null;
+        }
+
+        @Override
+        public List<io.debezium.relational.Attribute> attributes() {
+            return java.util.Collections.emptyList();
+        }
+
+        @Override
         public List<String> retrieveColumnNames() {
             return Collections.emptyList();
         }

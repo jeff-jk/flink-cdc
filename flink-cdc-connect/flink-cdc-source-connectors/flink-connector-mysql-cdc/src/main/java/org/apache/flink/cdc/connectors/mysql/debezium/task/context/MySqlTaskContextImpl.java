@@ -22,7 +22,14 @@ import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlTaskContext;
 
-/** A subclass implementation of {@link MySqlTaskContext} which reuses one BinaryLogClient. */
+/**
+ * A subclass implementation of {@link MySqlTaskContext} which reuses one BinaryLogClient.
+ *
+ * <p>At Debezium 2.7 {@code BinlogTaskContext} owns both the schema and a {@code BinaryLogClient}
+ * it creates itself, and {@code BinlogStreamingChangeEventSource} reads the client back off the
+ * task context. Flink needs one client per subtask rather than one per split, so only {@link
+ * #getBinaryLogClient()} is overridden; the schema comes from the base class.
+ */
 public class MySqlTaskContextImpl extends MySqlTaskContext {
 
     private final BinaryLogClient reusedBinaryLogClient;

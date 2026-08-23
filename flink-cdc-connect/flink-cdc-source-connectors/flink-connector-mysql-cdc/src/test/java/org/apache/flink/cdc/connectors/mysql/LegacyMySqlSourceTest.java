@@ -839,7 +839,8 @@ public class LegacyMySqlSourceTest extends LegacyMySqlTestBase {
                                     "test",
                                     "test",
                                     "CREATE TABLE test(a int)",
-                                    null)
+                                    null,
+                                    java.time.Instant.EPOCH)
                             .document();
             historyState.add(writer.write(document));
         }
@@ -1217,6 +1218,18 @@ public class LegacyMySqlSourceTest extends LegacyMySqlTestBase {
         }
     }
 
+    /**
+     * Debezium 1.9 and Debezium 2.7 both write a boolean {@code true} into the {@code snapshot}
+     * offset field (javap: {@code BinlogOffsetContext#getOffset} puts {@code Boolean.valueOf(true)}
+     * under the {@code "snapshot"} key at 2.7.4.Final); the 3.x line writes the snapshot mode name
+     * (e.g. {@code INITIAL}) instead. Accept both so the assertion keeps testing "this history
+     * record was produced during the snapshot" on either target.
+     */
+    private static boolean isSnapshotMarker(String snapshotField) {
+        Assertions.assertThat(snapshotField).as("$.position.snapshot").isNotNull();
+        return !"false".equalsIgnoreCase(snapshotField);
+    }
+
     private void assertHistoryState(
             TestingListState<String> historyState, boolean useLegacyImplementation) {
         Assertions.assertThat(historyState.list).isNotEmpty();
@@ -1244,9 +1257,11 @@ public class LegacyMySqlSourceTest extends LegacyMySqlTestBase {
                                     history ->
                                             JsonPath.read(history, "$.source.server")
                                                             .equals("mysql_binlog_source")
-                                                    && JsonPath.read(history, "$.position.snapshot")
-                                                            .toString()
-                                                            .equals("true")
+                                                    && isSnapshotMarker(
+                                                            JsonPath.read(
+                                                                            history,
+                                                                            "$.position.snapshot")
+                                                                    .toString())
                                                     && JsonPath.read(history, "$.ddl")
                                                             .toString()
                                                             .startsWith("CREATE TABLE `products`"));
@@ -1345,6 +1360,17 @@ public class LegacyMySqlSourceTest extends LegacyMySqlTestBase {
         @Override
         public List<String> primaryKeyColumnNames() {
             return Collections.emptyList();
+        }
+
+        @Override
+        public io.debezium.relational.Attribute attributeWithName(String name) {
+            // Debezium 2.x added table attributes; not needed by these tests.
+            return null;
+        }
+
+        @Override
+        public List<io.debezium.relational.Attribute> attributes() {
+            return java.util.Collections.emptyList();
         }
 
         @Override

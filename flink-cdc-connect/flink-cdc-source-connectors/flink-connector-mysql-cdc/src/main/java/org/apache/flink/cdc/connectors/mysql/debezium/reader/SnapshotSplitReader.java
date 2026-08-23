@@ -44,7 +44,7 @@ import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.source.spi.ChangeEventSource;
 import io.debezium.pipeline.spi.SnapshotResult;
-import io.debezium.util.SchemaNameAdjuster;
+import io.debezium.schema.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
@@ -144,7 +144,7 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
                         statefulTaskContext.getDatabaseSchema(),
                         statefulTaskContext.getConnection(),
                         statefulTaskContext.getDispatcher(),
-                        statefulTaskContext.getTopicSelector(),
+                        statefulTaskContext.getTopicNamingStrategy(),
                         statefulTaskContext.getSnapshotReceiver(),
                         StatefulTaskContext.getClock(),
                         currentSnapshotSplit,
@@ -253,6 +253,7 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
                 statefulTaskContext.getTaskContext(),
                 (MySqlStreamingChangeEventSourceMetrics)
                         statefulTaskContext.getStreamingChangeEventSourceMetrics(),
+                statefulTaskContext.getSnapshotterService(),
                 backfillBinlogSplit,
                 event -> true);
     }
@@ -262,7 +263,7 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
         final SignalEventDispatcher signalEventDispatcher =
                 new SignalEventDispatcher(
                         statefulTaskContext.getOffsetContext().getOffset(),
-                        statefulTaskContext.getTopicSelector().getPrimaryTopic(),
+                        statefulTaskContext.getTopicNamingStrategy().schemaChangeTopic(),
                         statefulTaskContext.getDispatcher().getQueue());
         signalEventDispatcher.dispatchWatermarkEvent(
                 backFillBinlogSplit,
@@ -476,6 +477,33 @@ public class SnapshotSplitReader implements DebeziumReader<SourceRecords, MySqlS
         @Override
         public boolean isRunning() {
             return lowWatermark != null && highWatermark != null;
+        }
+
+        // Debezium 2.x additions: the pause/resume protocol used by blocking snapshots. Flink CDC
+        // performs chunk-based snapshots itself, so pausing is never requested.
+        @Override
+        public boolean isPaused() {
+            return false;
+        }
+
+        @Override
+        public void resumeStreaming() {
+            // no-op
+        }
+
+        @Override
+        public void waitSnapshotCompletion() {
+            // no-op
+        }
+
+        @Override
+        public void streamingPaused() {
+            // no-op
+        }
+
+        @Override
+        public void waitStreamingPaused() {
+            // no-op
         }
     }
 }

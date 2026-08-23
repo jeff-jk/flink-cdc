@@ -173,12 +173,12 @@ public class MySqlSource {
             // connectors,
             // since it is used as a prefix for all Kafka topic names emanating from this connector.
             // Only alphanumeric characters and underscores should be used.
-            props.setProperty("database.server.name", DATABASE_SERVER_NAME);
+            props.setProperty("topic.prefix", DATABASE_SERVER_NAME);
             props.setProperty("database.hostname", checkNotNull(hostname));
             props.setProperty("database.user", checkNotNull(username));
             props.setProperty("database.password", checkNotNull(password));
             props.setProperty("database.port", String.valueOf(port));
-            props.setProperty("database.history.skip.unparseable.ddl", String.valueOf(true));
+            props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
             // debezium use "long" mode to handle unsigned bigint by default,
             // but it'll cause lose of precise when the value is larger than 2^63,
             // so use "precise" mode to avoid it.
@@ -186,6 +186,17 @@ public class MySqlSource {
 
             if (serverId != null) {
                 props.setProperty("database.server.id", String.valueOf(serverId));
+            } else {
+                // Debezium 2.x removed the random default of 'database.server.id' (0 occurrences of
+                // randomServerId in the 2.7.4.Final mysql and binlog jars, 1 at 1.9.8).
+                int lowestServerId = 5400;
+                int highestServerId = 6400;
+                props.setProperty(
+                        "database.server.id",
+                        String.valueOf(
+                                lowestServerId
+                                        + new java.util.Random()
+                                                .nextInt(highestServerId - lowestServerId)));
             }
             if (databaseList != null) {
                 props.setProperty("database.include.list", String.join(",", databaseList));
@@ -194,7 +205,7 @@ public class MySqlSource {
                 props.setProperty("table.include.list", String.join(",", tableList));
             }
             if (serverTimeZone != null) {
-                props.setProperty("database.serverTimezone", serverTimeZone);
+                props.setProperty("database.connectionTimeZone", serverTimeZone);
             }
 
             DebeziumOffset specificOffset = null;
@@ -204,18 +215,27 @@ public class MySqlSource {
                     break;
 
                 case EARLIEST_OFFSET:
+                    // Debezium 2.7 still declares snapshot.mode=never: the config value is present
+                    // in BinlogConnectorConfig$SnapshotMode alongside no_data, schema_only,
+                    // recovery and schema_only_recovery. It skips the snapshot AND starts from the
+                    // earliest retained binlog, which is exactly this mode's contract, so the
+                    // upstream mapping is restored unchanged.
                     props.setProperty("snapshot.mode", "never");
                     break;
 
                 case LATEST_OFFSET:
-                    props.setProperty("snapshot.mode", "schema_only");
+                    // Debezium 2.7 declares both 'schema_only' and its newer alias 'no_data';
+                    // 'no_data' is used here because it is the spelling that survives into 3.x.
+                    props.setProperty("snapshot.mode", "no_data");
                     break;
 
                 case SPECIFIC_OFFSETS:
                     // if binlog offset is specified, 'snapshot.mode=schema_only_recovery' must
                     // be configured. It only snapshots the schemas, not the data,
                     // and continue binlog reading from the specified offset
-                    props.setProperty("snapshot.mode", "schema_only_recovery");
+                    // Debezium 2.7 declares both 'schema_only_recovery' and its newer alias
+                    // 'recovery'; 'recovery' is used because it survives into 3.x.
+                    props.setProperty("snapshot.mode", "recovery");
 
                     specificOffset = new DebeziumOffset();
                     Map<String, String> sourcePartition = new HashMap<>();
@@ -229,6 +249,10 @@ public class MySqlSource {
                     break;
 
                 case TIMESTAMP:
+                    // Implemented as a filter: SeekBinlogToTimestampFilter drops records until
+                    // source.ts_ms reaches the requested instant, which requires the stream to
+                    // begin BEFORE that instant. snapshot.mode=never gives exactly that on 2.7
+                    // (see EARLIEST_OFFSET above), so the upstream mapping is restored unchanged.
                     checkNotNull(deserializer);
                     props.setProperty("snapshot.mode", "never");
                     deserializer =

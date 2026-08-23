@@ -49,10 +49,9 @@ import com.github.shyiko.mysql.binlog.event.Event;
 import com.github.shyiko.mysql.binlog.event.EventHeaderV4;
 import com.github.shyiko.mysql.binlog.event.EventType;
 import com.github.shyiko.mysql.binlog.event.WriteRowsEventData;
-import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlOffsetContext;
-import io.debezium.connector.mysql.MySqlPartition;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.relational.TableId;
@@ -66,6 +65,7 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.testcontainers.lifecycle.Startables;
 
 import java.sql.Connection;
@@ -97,6 +97,13 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
     private static final String TEST_USER = "mysqluser";
     private static final String TEST_PASSWORD = "mysqlpw";
     private static final Duration DEFAULT_TIMEOUT = Duration.ofSeconds(30);
+
+    /**
+     * Upper bound for the "poll until the expected number of records has arrived" loops below.
+     * Without it a reader that produces fewer records than expected turns into a stalled test that
+     * only ends in the global test timeout, with no indication of what did arrive.
+     */
+    private static final Duration RECORD_POLL_TIMEOUT = Duration.ofSeconds(60);
 
     private final UniqueDatabase customerDatabase =
             new UniqueDatabase(MYSQL_CONTAINER, "customer", TEST_USER, TEST_PASSWORD);
@@ -887,8 +894,29 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         // events from existing events by timestamp.
         Thread.sleep(2000);
 
-        // Capture current timestamp now
-        long startTimestamp = System.currentTimeMillis();
+        // Capture current timestamp now, placed one second into the two-second gap opened above
+        // rather than at its end.
+        //
+        // The value is handed to StartupOptions.timestamp() and ends up in the predicate that
+        // BinlogSplitReader#createEventFilter installs for TIMESTAMP startup, which drops every row
+        // mutation whose *binlog event header* timestamp - a whole second stamped by the MySQL
+        // server, from the server's clock - is below it. Taking the instant from the host clock and
+        // then asserting on events the test is about to write therefore requires the host and the
+        // database container to agree on the current second; when they disagree by as little as one
+        // second in the unfavourable direction, the events this test produces fall below the
+        // threshold, the filter drops them, and the reader legitimately returns nothing at all.
+        // That
+        // is how these two tests used to fail intermittently, and the tell is a result list holding
+        // a
+        // *suffix* of the expected records (or none of them) rather than a prefix.
+        //
+        // The sleep above exists precisely to separate the events that follow from the ones that
+        // precede them by more than a second, so the safe place for the boundary is inside that
+        // gap:
+        // everything written before it is at least two seconds older, and everything written after
+        // it
+        // stays above the threshold even with a second of clock skew either way.
+        long startTimestamp = System.currentTimeMillis() - 1000;
 
         // Create a new config to start reading from the offset captured above
         MySqlSourceConfig sourceConfig =
@@ -947,8 +975,29 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         // events from existing events by timestamp.
         Thread.sleep(2000);
 
-        // Capture current timestamp now
-        long startTimestamp = System.currentTimeMillis();
+        // Capture current timestamp now, placed one second into the two-second gap opened above
+        // rather than at its end.
+        //
+        // The value is handed to StartupOptions.timestamp() and ends up in the predicate that
+        // BinlogSplitReader#createEventFilter installs for TIMESTAMP startup, which drops every row
+        // mutation whose *binlog event header* timestamp - a whole second stamped by the MySQL
+        // server, from the server's clock - is below it. Taking the instant from the host clock and
+        // then asserting on events the test is about to write therefore requires the host and the
+        // database container to agree on the current second; when they disagree by as little as one
+        // second in the unfavourable direction, the events this test produces fall below the
+        // threshold, the filter drops them, and the reader legitimately returns nothing at all.
+        // That
+        // is how these two tests used to fail intermittently, and the tell is a result list holding
+        // a
+        // *suffix* of the expected records (or none of them) rather than a prefix.
+        //
+        // The sleep above exists precisely to separate the events that follow from the ones that
+        // precede them by more than a second, so the safe place for the boundary is inside that
+        // gap:
+        // everything written before it is at least two seconds older, and everything written after
+        // it
+        // stays above the threshold even with a second of clock skew either way.
+        long startTimestamp = System.currentTimeMillis() - 1000;
 
         // Create a new config to start reading from the offset captured above
         MySqlSourceConfig sourceConfig =
@@ -1086,16 +1135,163 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
 
         try {
             reader.submitSplit(split);
-            reader.pollSplitRecords();
-        } catch (Throwable t) {
-            assertContainsErrorMsg(
-                    t,
-                    "The required binary logs are no longer available on the server. This may happen in following situations:\n"
-                            + "1. The speed of CDC source reading is too slow to exceed the binlog expired period. You can consider increasing the binary log expiration period, you can also to check whether there is back pressure in the job and optimize your job.\n"
-                            + "2. The job runs normally, but something happens in the database and lead to the binlog cleanup. You can try to check why this cleanup happens from MySQL side.");
+            // The failure is raised asynchronously on the binlog client thread, so poll until it
+            // surfaces instead of polling exactly once: a single poll returns an empty batch if it
+            // happens to run before the client has connected, and this assertion would then never
+            // be executed at all.
+            assertThatThrownBy(() -> pollUntilThrown(reader))
+                    .satisfies(
+                            t ->
+                                    assertContainsErrorMsg(
+                                            t,
+                                            "The required binary logs are no longer available on the server. This may happen in following situations:\n"
+                                                    + "1. The speed of CDC source reading is too slow to exceed the binlog expired period. You can consider increasing the binary log expiration period, you can also to check whether there is back pressure in the job and optimize your job.\n"
+                                                    + "2. The job runs normally, but something happens in the database and lead to the binlog cleanup. You can try to check why this cleanup happens from MySQL side."));
         } finally {
             reader.close();
         }
+    }
+
+    /**
+     * A fatal binlog failure is raised on the binlog client thread, not on the reader thread, and
+     * the streaming source stays parked in its {@code while (context.isRunning())} loop afterwards.
+     * A reader that has already stopped its read task therefore has no queue left to poll, and the
+     * failure must still be reported rather than silently dropped.
+     */
+    @Test
+    @Timeout(120)
+    void testFatalStreamingErrorIsReportedAfterReadTaskStopped() throws Exception {
+        customerDatabase.createAndInitialize();
+        MySqlSourceConfig sourceConfig =
+                getConfig(StartupOptions.latest(), new String[] {"customers"});
+        binaryLogClient = DebeziumUtils.createBinaryClient(sourceConfig.getDbzConfiguration());
+        mySqlConnection = DebeziumUtils.createMySqlConnection(sourceConfig);
+
+        StatefulTaskContext statefulTaskContext =
+                new StatefulTaskContext(sourceConfig, binaryLogClient, mySqlConnection);
+        BinlogSplitReader reader = new BinlogSplitReader(statefulTaskContext, 0);
+        try {
+            reader.submitSplit(createBinlogSplit(sourceConfig));
+            // Whatever stopped the read task first (an end watermark, or the reader being closed),
+            // a failure recorded afterwards must not disappear.
+            reader.stopBinlogReadTask();
+            statefulTaskContext
+                    .getErrorHandler()
+                    .setProducerThrowable(new RuntimeException("Fatal binlog client failure"));
+
+            assertThatThrownBy(reader::pollSplitRecords)
+                    .rootCause()
+                    .isExactlyInstanceOf(RuntimeException.class)
+                    .hasMessage("Fatal binlog client failure");
+        } finally {
+            reader.close();
+        }
+    }
+
+    /**
+     * A recorded producer failure is rethrown by every {@code ChangeEventQueue#poll()} call,
+     * including the one {@code StatefulTaskContext#close()} uses to unblock the producer. Closing a
+     * failed reader must still release the binlog client, the connection and the reader thread,
+     * otherwise every failed split leaks a live replica connection.
+     */
+    @Test
+    @Timeout(120)
+    void testCloseReleasesResourcesAfterFatalStreamingError() throws Exception {
+        customerDatabase.createAndInitialize();
+        MySqlSourceConfig sourceConfig =
+                getConfig(StartupOptions.latest(), new String[] {"customers"});
+        binaryLogClient = DebeziumUtils.createBinaryClient(sourceConfig.getDbzConfiguration());
+        mySqlConnection = DebeziumUtils.createMySqlConnection(sourceConfig);
+
+        StatefulTaskContext statefulTaskContext =
+                new StatefulTaskContext(sourceConfig, binaryLogClient, mySqlConnection);
+        BinlogSplitReader reader = new BinlogSplitReader(statefulTaskContext, 0);
+        reader.submitSplit(createBinlogSplit(sourceConfig));
+        // Wait until the binlog client is actually streaming, so that closing has something to
+        // release.
+        CommonTestUtils.waitUtil(
+                () -> statefulTaskContext.getBinaryLogClient().isConnected(),
+                DEFAULT_TIMEOUT,
+                "Timeout waiting for the binlog client to connect");
+        statefulTaskContext
+                .getErrorHandler()
+                .setProducerThrowable(new RuntimeException("Fatal binlog client failure"));
+
+        reader.close();
+
+        assertThat(statefulTaskContext.getBinaryLogClient().isConnected()).isFalse();
+        assertThat(reader.getExecutorService().isTerminated()).isTrue();
+    }
+
+    /**
+     * {@code BinaryLogClient#setGtidSet(String)} switches GTID mode on for good: {@code
+     * gtidEnabled} is a private field that is only ever assigned {@code false} in the constructor,
+     * and {@code setGtidSet(null)} returns without doing anything. Flink hands one client to a
+     * {@link StatefulTaskContext} that is re-configured for every split of a subtask, and Debezium
+     * picks the streaming mode per split from the split's starting offset, so a split that has to
+     * be streamed from a binlog file and position must not inherit the GTID state that an earlier
+     * split installed — otherwise it is streamed with {@code COM_BINLOG_DUMP_GTID} from the wrong
+     * place and the server answers with e.g. {@code Cannot replicate because the source purged
+     * required binary logs}.
+     *
+     * <p>The {@code setGtidSet} call below is the one Debezium itself makes: {@code
+     * BinlogStreamingChangeEventSource#execute} calls {@code client.setGtidSet(filteredGtidSet)}
+     * before connecting whenever it streams a GTID-bearing offset. Asserting on the client state
+     * rather than on streamed records keeps this test independent of the binlog contents.
+     */
+    @Test
+    @Timeout(120)
+    void testReusedBinlogClientDoesNotInheritGtidMode() throws Exception {
+        customerDatabase.createAndInitialize();
+        MySqlSourceConfig connectionConfig = getConfig(new String[] {"customers"});
+        binaryLogClient = DebeziumUtils.createBinaryClient(connectionConfig.getDbzConfiguration());
+        mySqlConnection = DebeziumUtils.createMySqlConnection(connectionConfig);
+
+        BinlogOffset startingOffset = DebeziumUtils.currentBinlogOffset(mySqlConnection);
+        MySqlSourceConfig gtidConfig =
+                getConfig(
+                        StartupOptions.specificOffset(startingOffset.getGtidSet()),
+                        new String[] {"customers"});
+        MySqlSourceConfig filePositionConfig =
+                getConfig(
+                        StartupOptions.specificOffset(
+                                startingOffset.getFilename(), startingOffset.getPosition()),
+                        new String[] {"customers"});
+        MySqlBinlogSplit gtidSplit = createBinlogSplit(gtidConfig);
+        MySqlBinlogSplit filePositionSplit = createBinlogSplit(filePositionConfig);
+
+        StatefulTaskContext statefulTaskContext =
+                new StatefulTaskContext(gtidConfig, binaryLogClient, mySqlConnection);
+
+        // A split that is streamed by GTID keeps the client it was handed ...
+        statefulTaskContext.configure(gtidSplit);
+        assertThat(statefulTaskContext.getBinaryLogClient()).isSameAs(binaryLogClient);
+        binaryLogClient.setGtidSet(statefulTaskContext.getOffsetContext().gtidSet());
+        assertThat(binaryLogClient.getGtidSet()).isNotNull();
+
+        // ... but the next split, which has to be streamed from a binlog file and position, must
+        // not see that state.
+        statefulTaskContext.configure(filePositionSplit);
+        assertThat(statefulTaskContext.getBinaryLogClient()).isNotSameAs(binaryLogClient);
+        assertThat(statefulTaskContext.getBinaryLogClient().getGtidSet()).isNull();
+
+        // A client that never had GTID mode switched on is kept as is.
+        BinaryLogClient replacedClient = statefulTaskContext.getBinaryLogClient();
+        statefulTaskContext.configure(gtidSplit);
+        assertThat(statefulTaskContext.getBinaryLogClient()).isSameAs(replacedClient);
+    }
+
+    /**
+     * Polls the reader until it throws, bounded by {@link #DEFAULT_TIMEOUT}. Used by tests that
+     * expect an asynchronous binlog failure to surface out of the reader.
+     */
+    private void pollUntilThrown(BinlogSplitReader reader) throws Exception {
+        long deadline = System.currentTimeMillis() + DEFAULT_TIMEOUT.toMillis();
+        while (System.currentTimeMillis() < deadline) {
+            reader.pollSplitRecords();
+        }
+        throw new AssertionError(
+                String.format("The reader did not report any failure within %s.", DEFAULT_TIMEOUT));
     }
 
     @Test
@@ -1254,10 +1450,7 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         try (MySqlConnection jdbc = DebeziumUtils.createMySqlConnection(sourceConfig)) {
             Map<TableId, TableChanges.TableChange> tableSchemas =
                     TableDiscoveryUtils.discoverSchemaForCapturedTables(
-                            new MySqlPartition(
-                                    sourceConfig.getMySqlConnectorConfig().getLogicalName()),
-                            sourceConfig,
-                            jdbc);
+                            DebeziumUtils.createMySqlPartition(sourceConfig), sourceConfig, jdbc);
             return MySqlBinlogSplit.fillTableSchemas(
                     binlogSplitAssigner.getNext().get().asBinlogSplit(), tableSchemas);
         }
@@ -1314,7 +1507,14 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
     private List<String> readBinlogSplits(
             DataType dataType, BinlogSplitReader reader, int expectedSize) {
         List<String> actual = new ArrayList<>();
+        long deadline = System.currentTimeMillis() + RECORD_POLL_TIMEOUT.toMillis();
         while (actual.size() < expectedSize) {
+            if (System.currentTimeMillis() > deadline) {
+                throw new AssertionError(
+                        String.format(
+                                "Timed out after %s waiting for %d records from the binlog split reader. Records read so far: %s",
+                                RECORD_POLL_TIMEOUT, expectedSize, actual));
+            }
             List<String> results =
                     formatResult(
                             pollRecordsFromReader(reader, RecordUtils::isDataChangeRecord),
@@ -1414,7 +1614,14 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         // step-5: fetched all produced binlog data and format them
         // Put snapshot records into final collection first
         List<String> actual = new ArrayList<>(formatResult(snapshotRecords, dataType));
+        long deadline = System.currentTimeMillis() + RECORD_POLL_TIMEOUT.toMillis();
         while (actual.size() < expectedSize) {
+            if (System.currentTimeMillis() > deadline) {
+                throw new AssertionError(
+                        String.format(
+                                "Timed out after %s waiting for %d records from the binlog split reader. Records read so far: %s",
+                                RECORD_POLL_TIMEOUT, expectedSize, actual));
+            }
             actual.addAll(
                     formatResult(
                             pollRecordsFromReader(binlogReader, RecordUtils::isDataChangeRecord),

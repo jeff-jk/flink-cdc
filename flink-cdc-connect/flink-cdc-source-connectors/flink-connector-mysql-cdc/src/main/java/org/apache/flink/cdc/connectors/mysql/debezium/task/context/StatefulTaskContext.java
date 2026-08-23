@@ -28,16 +28,15 @@ import org.apache.flink.cdc.connectors.mysql.source.split.MySqlSplit;
 import com.github.shyiko.mysql.binlog.BinaryLogClient;
 import io.debezium.connector.AbstractSourceInfo;
 import io.debezium.connector.base.ChangeEventQueue;
-import io.debezium.connector.mysql.GtidSet;
-import io.debezium.connector.mysql.GtidUtils;
 import io.debezium.connector.mysql.MySqlChangeEventSourceMetricsFactory;
-import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlOffsetContext;
 import io.debezium.connector.mysql.MySqlPartition;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSourceMetrics;
-import io.debezium.connector.mysql.MySqlTopicSelector;
+import io.debezium.connector.mysql.gtid.GtidUtils;
+import io.debezium.connector.mysql.gtid.MySqlGtidSet;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.data.Envelope;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
@@ -48,11 +47,12 @@ import io.debezium.pipeline.source.spi.EventMetadataProvider;
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.spi.Offsets;
 import io.debezium.relational.TableId;
-import io.debezium.schema.DataCollectionId;
-import io.debezium.schema.TopicSelector;
+import io.debezium.schema.SchemaNameAdjuster;
+import io.debezium.snapshot.SnapshotterService;
+import io.debezium.spi.schema.DataCollectionId;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Clock;
 import io.debezium.util.Collect;
-import io.debezium.util.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Struct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -82,13 +82,20 @@ public class StatefulTaskContext implements AutoCloseable {
     private final MySqlEventMetadataProvider metadataProvider;
     private final SchemaNameAdjuster schemaNameAdjuster;
     private final MySqlConnection connection;
-    private final BinaryLogClient binaryLogClient;
+
+    /**
+     * One binlog client is reused for every split this context is configured with. It is not final:
+     * a client whose GTID mode has been switched on cannot be switched back (see {@link
+     * #replaceBinaryLogClientIfGtidModeLatched(MySqlOffsetContext)}), so it is replaced rather than
+     * mutated when a split has to be streamed by binlog file and position.
+     */
+    private BinaryLogClient binaryLogClient;
 
     private MySqlDatabaseSchema databaseSchema;
     private MySqlTaskContextImpl taskContext;
     private MySqlOffsetContext offsetContext;
     private MySqlPartition mySqlPartition;
-    private TopicSelector<TableId> topicSelector;
+    private TopicNamingStrategy<TableId> topicNamingStrategy;
     private SnapshotChangeEventSourceMetrics<MySqlPartition> snapshotChangeEventSourceMetrics;
     private StreamingChangeEventSourceMetrics<MySqlPartition> streamingChangeEventSourceMetrics;
     private EventDispatcherImpl<TableId> dispatcher;
@@ -96,6 +103,7 @@ public class StatefulTaskContext implements AutoCloseable {
     private SignalEventDispatcher signalEventDispatcher;
     private ChangeEventQueue<DataChangeEvent> queue;
     private ErrorHandler errorHandler;
+    private SnapshotterService snapshotterService;
 
     public StatefulTaskContext(
             MySqlSourceConfig sourceConfig,
@@ -112,25 +120,36 @@ public class StatefulTaskContext implements AutoCloseable {
     public void configure(MySqlSplit mySqlSplit) {
         // initial stateful objects
         final boolean tableIdCaseInsensitive = connection.isTableIdCaseSensitive();
-        this.topicSelector = MySqlTopicSelector.defaultSelector(connectorConfig);
+        // Debezium 2.7 resolves the Snapshotter through the connector's service registry, which
+        // BaseSourceTask normally populates.
+        DebeziumUtils.registerServiceProviders(connectorConfig);
+        this.topicNamingStrategy =
+                connectorConfig.getTopicNamingStrategy(MySqlConnectorConfig.TOPIC_NAMING_STRATEGY);
         EmbeddedFlinkDatabaseHistory.registerHistory(
                 sourceConfig
                         .getDbzConfiguration()
                         .getString(EmbeddedFlinkDatabaseHistory.DATABASE_HISTORY_INSTANCE_NAME),
                 mySqlSplit.getTableSchemas().values());
 
-        Optional.ofNullable(databaseSchema).ifPresent(MySqlDatabaseSchema::close);
-        this.databaseSchema =
-                DebeziumUtils.createMySqlDatabaseSchema(connectorConfig, tableIdCaseInsensitive);
-
-        this.mySqlPartition = new MySqlPartition(connectorConfig.getLogicalName());
-
+        // The offset context is resolved before anything that captures the binlog client, because
+        // it decides whether this split can be streamed with the client that the previous split
+        // left behind.
         this.offsetContext =
                 loadStartingOffsetState(new MySqlOffsetContext.Loader(connectorConfig), mySqlSplit);
-        validateAndLoadDatabaseHistory(offsetContext, databaseSchema);
+        replaceBinaryLogClientIfGtidModeLatched(offsetContext);
 
+        Optional.ofNullable(databaseSchema).ifPresent(MySqlDatabaseSchema::close);
+        this.snapshotterService =
+                connectorConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
+        // At Debezium 2.7 MySqlTaskContext takes the schema, so the schema comes first.
+        this.databaseSchema =
+                DebeziumUtils.createMySqlDatabaseSchema(connectorConfig, tableIdCaseInsensitive);
         this.taskContext =
                 new MySqlTaskContextImpl(connectorConfig, databaseSchema, binaryLogClient);
+
+        this.mySqlPartition = DebeziumUtils.createMySqlPartition(sourceConfig);
+
+        validateAndLoadDatabaseHistory(offsetContext, databaseSchema);
 
         final int queueSize =
                 mySqlSplit.isSnapshotSplit()
@@ -152,7 +171,7 @@ public class StatefulTaskContext implements AutoCloseable {
         this.dispatcher =
                 new EventDispatcherImpl<>(
                         connectorConfig,
-                        topicSelector,
+                        topicNamingStrategy,
                         databaseSchema,
                         queue,
                         connectorConfig.getTableFilters().dataCollectionFilter(),
@@ -164,7 +183,7 @@ public class StatefulTaskContext implements AutoCloseable {
 
         this.signalEventDispatcher =
                 new SignalEventDispatcher(
-                        offsetContext.getOffset(), topicSelector.getPrimaryTopic(), queue);
+                        offsetContext.getOffset(), topicNamingStrategy.schemaChangeTopic(), queue);
 
         final MySqlChangeEventSourceMetricsFactory changeEventSourceMetricsFactory =
                 new MySqlChangeEventSourceMetricsFactory(
@@ -180,9 +199,64 @@ public class StatefulTaskContext implements AutoCloseable {
                 new MySqlErrorHandler(connectorConfig, queue, taskContext, sourceConfig);
     }
 
+    /**
+     * Makes sure the reused {@link BinaryLogClient} does not carry the previous split's GTID state
+     * into a split that has to be streamed by binlog file and position.
+     *
+     * <p>{@code BinaryLogClient#setGtidSet(String)} in {@code mysql-binlog-connector-java 0.29.2}
+     * turns GTID mode on (and defaults an unset {@code binlogFilename} to {@code ""}) and there is
+     * no way to turn it off again: {@code gtidEnabled} is a private field that is only ever
+     * assigned {@code false} in the constructor, and {@code setGtidSet(null)} returns without doing
+     * anything. Once any split has installed a GTID set, every later split on the same client is
+     * streamed with {@code COM_BINLOG_DUMP_GTID} regardless of the file and position Debezium sets
+     * — the server then answers with e.g. {@code Cannot replicate because the source purged
+     * required binary logs ... the GTID set sent by the replica is ...}.
+     *
+     * <p>Flink reuses one client for every split of a subtask (that is the whole point of {@link
+     * MySqlTaskContextImpl}), and Debezium picks the streaming mode per split from the restored
+     * offset, so the two can disagree — for example when a split restored from a GTID-bearing
+     * offset is followed by one that starts from a timestamp or a binlog file and position, or when
+     * the server's {@code gtid_mode} changes (or the job fails over to a server without GTIDs)
+     * between two splits. Replacing the client is the only way to get back to a clean state.
+     *
+     * <p>Note this is deliberately conservative: the common orderings (snapshot backfills, then the
+     * binlog split; a suspended binlog split being resumed) all keep GTIDs, so the client is
+     * normally kept.
+     */
+    private void replaceBinaryLogClientIfGtidModeLatched(MySqlOffsetContext offsetContext) {
+        if (binaryLogClient == null || binaryLogClient.getGtidSet() == null) {
+            // GTID mode has not been switched on for this client yet. With
+            // GtidSafeBinaryLogClient in place, setGtidSet() is only ever honoured for a non-empty
+            // set, so "no GTID set" means "GTID mode is still off".
+            return;
+        }
+        final String splitGtidSet = offsetContext.gtidSet();
+        final boolean splitStreamsByGtid =
+                splitGtidSet != null
+                        && !splitGtidSet.trim().isEmpty()
+                        && connection.isGtidModeEnabled();
+        if (splitStreamsByGtid) {
+            return;
+        }
+        LOG.info(
+                "The reused binlog client is in GTID mode (GTID set {}) but this split has to be "
+                        + "streamed from a binlog file and position; replacing the client to clear "
+                        + "its GTID state.",
+                binaryLogClient.getGtidSet());
+        final BinaryLogClient staleClient = binaryLogClient;
+        this.binaryLogClient = DebeziumUtils.createBinaryClient(sourceConfig.getDbzConfiguration());
+        try {
+            staleClient.disconnect();
+        } catch (Exception e) {
+            LOG.warn("Failed to disconnect the replaced binlog client.", e);
+        }
+    }
+
     private void validateAndLoadDatabaseHistory(
             MySqlOffsetContext offset, MySqlDatabaseSchema schema) {
         schema.initializeStorage();
+        // HistorizedRelationalDatabaseSchema#recover does not declare InterruptedException at
+        // Debezium 2.7; that arrives with 3.x.
         schema.recover(Offsets.of(mySqlPartition, offset));
     }
 
@@ -227,16 +301,14 @@ public class StatefulTaskContext implements AutoCloseable {
             return true; // start at beginning ...
         }
 
-        String availableGtidStr = connection.knownGtidSet();
+        MySqlGtidSet availableGtidSet = connection.knownGtidSet();
+        String availableGtidStr = availableGtidSet == null ? null : availableGtidSet.toString();
         if (availableGtidStr == null || availableGtidStr.trim().isEmpty()) {
             // Last offsets had GTIDs but the server does not use them ...
             LOG.warn(
                     "Connector used GTIDs previously, but MySQL does not know of any GTIDs or they are not enabled");
             return false;
         }
-
-        // Get the GTID set that is available in the server ...
-        GtidSet availableGtidSet = new GtidSet(availableGtidStr);
 
         // GTIDs are enabled
         LOG.info("Merging server GTID set {} with restored GTID set {}", availableGtidSet, gtidStr);
@@ -246,7 +318,8 @@ public class StatefulTaskContext implements AutoCloseable {
         // the GTID. This is done to address the issue of being unable to recover from a checkpoint
         // in certain startup
         // modes.
-        GtidSet gtidSet = GtidUtils.fixRestoredGtidSet(availableGtidSet, new GtidSet(gtidStr));
+        MySqlGtidSet gtidSet =
+                GtidUtils.fixRestoredGtidSet(availableGtidSet, new MySqlGtidSet(gtidStr));
         LOG.info("Merged GTID set is {}", gtidSet);
 
         if (gtidSet.isContainedWithin(availableGtidSet)) {
@@ -255,11 +328,11 @@ public class StatefulTaskContext implements AutoCloseable {
                     availableGtidSet,
                     gtidSet);
             // The replication is concept of mysql master-slave replication protocol ...
-            final GtidSet gtidSetToReplicate =
+            final MySqlGtidSet gtidSetToReplicate =
                     connection.subtractGtidSet(availableGtidSet, gtidSet);
-            final GtidSet purgedGtidSet = connection.purgedGtidSet();
+            final MySqlGtidSet purgedGtidSet = connection.purgedGtidSet();
             LOG.info("Server has already purged {} GTIDs", purgedGtidSet);
-            final GtidSet nonPurgedGtidSetToReplicate =
+            final MySqlGtidSet nonPurgedGtidSetToReplicate =
                     connection.subtractGtidSet(gtidSetToReplicate, purgedGtidSet);
             LOG.info(
                     "GTID set {} known by the server but not processed yet, for replication are available only GTID set {}",
@@ -303,22 +376,56 @@ public class StatefulTaskContext implements AutoCloseable {
     @Override
     public void close() throws Exception {
         // BinaryLogClient still tries to enqueue records, if this queue is full, it will
-        // lead to deadlock.
+        // lead to deadlock. Drain the queue once to unblock the producer thread.
+        //
+        // This drain must not be allowed to abort the shutdown: a fatal producer
+        // failure is recorded on the queue and rethrown by *every* subsequent
+        // ChangeEventQueue#poll() call. Letting it propagate from here (as it did) skipped every
+        // step below, so a reader that died on a binlog error leaked its binlog client and its
+        // keep-alive thread, its JDBC connection, its database schema and its dispatcher for the
+        // rest of the JVM's lifetime.
         if (queue != null) {
-            queue.poll();
+            try {
+                queue.poll();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } catch (RuntimeException e) {
+                LOG.debug(
+                        "Ignoring the producer failure recorded on the change event queue while closing the task context.",
+                        e);
+            }
         }
-        if (connection != null) {
-            connection.close();
+        // Close everything else on a best-effort basis, so that one failing resource cannot leak
+        // the others, and report the first failure (with the rest suppressed) to the caller.
+        Exception firstError = null;
+        firstError = closeSafely(firstError, "MySQL connection", connection);
+        firstError =
+                closeSafely(
+                        firstError,
+                        "binary log client",
+                        binaryLogClient == null ? null : binaryLogClient::disconnect);
+        firstError = closeSafely(firstError, "MySQL database schema", databaseSchema);
+        firstError = closeSafely(firstError, "event dispatcher", dispatcher);
+        if (firstError != null) {
+            throw firstError;
         }
-        if (binaryLogClient != null) {
-            binaryLogClient.disconnect();
+    }
+
+    private static Exception closeSafely(
+            Exception firstError, String description, AutoCloseable closeable) {
+        if (closeable == null) {
+            return firstError;
         }
-        if (databaseSchema != null) {
-            databaseSchema.close();
+        try {
+            closeable.close();
+        } catch (Exception e) {
+            LOG.warn("Failed to close the {} of the MySQL task context.", description, e);
+            if (firstError == null) {
+                return e;
+            }
+            firstError.addSuppressed(e);
         }
-        if (dispatcher != null) {
-            dispatcher.close();
-        }
+        return firstError;
     }
 
     /** Copied from debezium for accessing here. */
@@ -428,8 +535,12 @@ public class StatefulTaskContext implements AutoCloseable {
         return mySqlPartition;
     }
 
-    public TopicSelector<TableId> getTopicSelector() {
-        return topicSelector;
+    public TopicNamingStrategy<TableId> getTopicNamingStrategy() {
+        return topicNamingStrategy;
+    }
+
+    public SnapshotterService getSnapshotterService() {
+        return snapshotterService;
     }
 
     public SnapshotChangeEventSourceMetrics<MySqlPartition> getSnapshotChangeEventSourceMetrics() {
