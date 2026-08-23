@@ -54,15 +54,32 @@ limitations under the License.
                                 <includes>
                                     <include>io.debezium:debezium-api</include>
                                     <include>io.debezium:debezium-embedded</include>
+                                    <!-- debezium-core is a real artifact again at Debezium 2.7,
+                                         so the 3.x debezium-connector-common rename does not
+                                         apply. The schema-history implementations have still
+                                         left debezium-core by 2.7 though, so the two
+                                         debezium-storage-* artifacts below must stay listed or
+                                         the uber jar ships with no schema history at all,
+                                         silently, on a green build. -->
                                     <include>io.debezium:debezium-core</include>
+                                    <include>io.debezium:debezium-storage-file</include>
+                                    <include>io.debezium:debezium-storage-kafka</include>
                                     <include>io.debezium:debezium-ddl-parser</include>
                                     <include>io.debezium:debezium-connector-mysql</include>
+                                    <!-- The shared binlog-based streaming engine is already a
+                                         separate artifact at Debezium 2.7:
+                                         debezium-connector-binlog-2.7.4.Final exists and
+                                         MySqlConnectorConfig extends BinlogConnectorConfig -->
+                                    <include>io.debezium:debezium-connector-binlog</include>
                                     <include>org.apache.flink:flink-cdc-common</include>
                                     <include>org.apache.flink:flink-connector-debezium</include>
                                     <include>org.apache.flink:flink-connector-mysql-cdc</include>
                                     <include>org.apache.flink:flink-cdc-flink*-compat</include>
                                     <include>org.antlr:antlr4-runtime</include>
                                     <include>org.apache.kafka:*</include>
+                                    <!-- Debezium 2.7's debezium-connector-binlog depends on
+                                         com.zendesk:mysql-binlog-connector-java; the io.debezium
+                                         fork of the client starts at 0.41.0, which is 3.x -->
                                     <include>com.zendesk:mysql-binlog-connector-java</include>
                                     <include>com.fasterxml.*:*</include>
                                     <include>com.google.guava:*</include>
