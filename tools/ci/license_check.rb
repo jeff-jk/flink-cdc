@@ -78,7 +78,15 @@ EXCEPTION_PACKAGES = [
   'jakarta.ws.rs',         # dual-licensed under GPL 2 and EPL 2.0
   'jakarta.json-api',      # dual-licensed under GPL 2 and EPL 2.0
   'org.eclipse.parsson',   # EPL 2.0
-  'org/eclipse/parsson/'   # EPL 2.0
+  'org/eclipse/parsson/',  # EPL 2.0
+  # Debezium 3.x pulls Kafka Connect 4.x, whose connect-runtime brings Jetty EE10 and with it
+  # jakarta.servlet-api. Its .xsd/.dtd/package.html files carry the standard
+  # "EPL-2.0 OR GPL-2.0-with-Classpath-Exception" boilerplate, i.e. the same dual licence already
+  # excepted above for jersey/hk2/jakarta.ws.rs. Category B, binary-only inclusion.
+  'jakarta.servlet',       # dual-licensed under GPL 2 with Classpath Exception and EPL 2.0
+  'jakarta/servlet/',      # dual-licensed under GPL 2 with Classpath Exception and EPL 2.0
+  'org.eclipse.jetty',     # dual-licensed under Apache 2.0 and EPL 2.0
+  'org/eclipse/jetty/'     # dual-licensed under Apache 2.0 and EPL 2.0
 ].freeze
 
 puts 'Start license check...'
