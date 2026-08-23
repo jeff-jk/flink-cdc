@@ -33,6 +33,46 @@ limitations under the License.
     <name>flink-connector-oracle-cdc</name>
     <packaging>jar</packaging>
 
+    <dependencyManagement>
+        <dependencies>
+            <!--
+                Dependency resolution, not a version choice. gt-main:28.2 puts JAXB on the
+                Oracle connector's classpath twice over:
+                  org.geotools:gt-main -> org.glassfish.jaxb:jaxb-runtime:2.3.1
+                                       -> javax.xml.bind:jaxb-api:2.3.1        (resolvable)
+                and, from elsewhere under the same subtree, a request for
+                  javax.xml.bind:jaxb-api:2.3.0-b161121.1438
+                a jaxb-bom-era build number that was only ever published to the http-only
+                (and therefore Maven-blocked) java.net repositories. This pin makes the
+                second request resolve to the Central release of the same API.
+
+                Deliberately a pin and not an <exclusion> on gt-main: an exclusion is
+                coordinate-wide, so excluding javax.xml.bind:jaxb-api would also drop the
+                2.3.1 copy that arrives under jaxb-runtime, and jaxb-runtime:2.3.1 needs it.
+                Dropping both would change the classpath release-3.6.0 already ships (gt-main
+                is unchanged by the Debezium upgrade) for the sake of a resolution warning.
+                Flink CDC itself only uses org.locationtech.jts from this tree
+                (GeometryConverter); depending on jts-core directly instead of gt-main would
+                remove the whole problem and is the change worth proposing separately.
+
+                What this pin cannot silence, so that nobody reads it as the pin failing:
+                resolving this subtree also logs four
+                  [ERROR] 'dependencyManagement...systemPath' for com.sun:tools:jar must
+                          specify an absolute path but is ${tools.jar}
+                lines while Maven builds effective models for the invalid jaxb-runtime
+                2.2.x POMs that live under the same gt-main tree. Those are non-fatal
+                Maven model warnings inside third-party POMs, they concern versions that
+                are not selected, the build succeeds through them, and they are present on
+                release-3.6.0, gt-main being untouched by the Debezium upgrade.
+            -->
+            <dependency>
+                <groupId>javax.xml.bind</groupId>
+                <artifactId>jaxb-api</artifactId>
+                <version>2.3.1</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
     <dependencies>
         <dependency>
             <groupId>org.geotools</groupId>

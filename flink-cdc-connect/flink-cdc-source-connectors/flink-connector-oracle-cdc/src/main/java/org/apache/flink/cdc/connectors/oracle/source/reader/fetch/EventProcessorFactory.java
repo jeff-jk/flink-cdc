@@ -20,16 +20,13 @@ package org.apache.flink.cdc.connectors.oracle.source.reader.fetch;
 import org.apache.flink.cdc.common.annotation.Internal;
 import org.apache.flink.cdc.connectors.base.WatermarkDispatcher;
 import org.apache.flink.cdc.connectors.base.source.meta.split.StreamSplit;
-import org.apache.flink.cdc.connectors.base.source.meta.wartermark.WatermarkKind;
-import org.apache.flink.cdc.connectors.oracle.source.meta.offset.RedoLogOffset;
 
-import io.debezium.DebeziumException;
 import io.debezium.connector.oracle.OracleConnection;
 import io.debezium.connector.oracle.OracleConnectorConfig;
 import io.debezium.connector.oracle.OracleDatabaseSchema;
 import io.debezium.connector.oracle.OracleOffsetContext;
 import io.debezium.connector.oracle.OraclePartition;
-import io.debezium.connector.oracle.OracleStreamingChangeEventSourceMetrics;
+import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSourceMetrics;
 import io.debezium.connector.oracle.logminer.events.LogMinerEventRow;
 import io.debezium.connector.oracle.logminer.processor.LogMinerEventProcessor;
 import io.debezium.connector.oracle.logminer.processor.infinispan.EmbeddedInfinispanLogMinerEventProcessor;
@@ -39,18 +36,31 @@ import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.ChangeEventSource;
 import io.debezium.relational.TableId;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 import java.sql.SQLException;
 
 /**
- * Factory to produce a LogMinerEventProcessor with enhanced processRow method to distinguish
- * whether is bounded.
+ * Factory producing a {@link LogMinerEventProcessor} whose {@code processRow} additionally stops
+ * the read once a snapshot split's high watermark is reached.
+ *
+ * <p>Debezium 2.7 buffers LogMiner events in one of three {@code LogMinerEventProcessor}
+ * implementations chosen by {@code log.mining.buffer.type}, and the only per-row hook is {@code
+ * AbstractLogMinerEventProcessor#processRow(OraclePartition, LogMinerEventRow)} — which is {@code
+ * protected}, so each concrete processor has to be subclassed separately. Vanilla 2.7.4 selects
+ * them through {@code OracleConnectorConfig.LogMiningBufferType#createProcessor}, an abstract enum
+ * method that cannot be overridden, and {@code LogMinerStreamingChangeEventSource#createProcessor}
+ * — the one call site — is {@code private}; hence the {@code LogMinerStreamingChangeEventSource}
+ * shadow that widens it to {@code protected}.
+ *
+ * <p>Debezium 3.x removed the {@code logminer.processor} package entirely and moved per-row
+ * dispatch into a single buffer-agnostic {@code
+ * AbstractLogMinerStreamingChangeEventSource#processEvent}, which is why the 3.6 target could
+ * replace this class with {@link BoundedRedoLogReader} alone. On 2.7 both are needed: this factory
+ * supplies the three subclasses, and {@link BoundedRedoLogReader} holds the shared bounded-read
+ * check they all delegate to.
  */
 @Internal
 public class EventProcessorFactory {
-    private static final Logger LOG = LoggerFactory.getLogger(EventProcessorFactory.class);
 
     private EventProcessorFactory() {}
 
@@ -63,66 +73,66 @@ public class EventProcessorFactory {
             OraclePartition partition,
             OracleOffsetContext offsetContext,
             OracleDatabaseSchema schema,
-            OracleStreamingChangeEventSourceMetrics metrics,
+            LogMinerStreamingChangeEventSourceMetrics metrics,
             ErrorHandler errorHandler,
             StreamSplit redoLogSplit) {
         final OracleConnectorConfig.LogMiningBufferType bufferType =
                 connectorConfig.getLogMiningBufferType();
-        if (bufferType.equals(OracleConnectorConfig.LogMiningBufferType.MEMORY)) {
-            return new CDCMemoryLogMinerEventProcessor(
-                    context,
-                    connectorConfig,
-                    jdbcConnection,
-                    eventDispatcher,
-                    watermarkDispatcher,
-                    partition,
-                    offsetContext,
-                    schema,
-                    metrics,
-                    errorHandler,
-                    redoLogSplit);
-        } else if (bufferType.equals(
-                OracleConnectorConfig.LogMiningBufferType.INFINISPAN_EMBEDDED)) {
-            return new CDCEmbeddedInfinispanLogMinerEventProcessor(
-                    context,
-                    connectorConfig,
-                    jdbcConnection,
-                    eventDispatcher,
-                    watermarkDispatcher,
-                    partition,
-                    offsetContext,
-                    schema,
-                    metrics,
-                    errorHandler,
-                    redoLogSplit);
-        } else if (bufferType.equals(OracleConnectorConfig.LogMiningBufferType.INFINISPAN_REMOTE)) {
-            return new CDCRemoteInfinispanLogMinerEventProcessor(
-                    context,
-                    connectorConfig,
-                    jdbcConnection,
-                    eventDispatcher,
-                    watermarkDispatcher,
-                    partition,
-                    offsetContext,
-                    schema,
-                    metrics,
-                    errorHandler,
-                    redoLogSplit);
-        } else {
-            throw new IllegalArgumentException(
-                    "not support this type of bufferType: " + bufferType);
+        switch (bufferType) {
+            case MEMORY:
+                return new CDCMemoryLogMinerEventProcessor(
+                        context,
+                        connectorConfig,
+                        jdbcConnection,
+                        eventDispatcher,
+                        watermarkDispatcher,
+                        partition,
+                        offsetContext,
+                        schema,
+                        metrics,
+                        errorHandler,
+                        redoLogSplit);
+            case INFINISPAN_EMBEDDED:
+                return new CDCEmbeddedInfinispanLogMinerEventProcessor(
+                        context,
+                        connectorConfig,
+                        jdbcConnection,
+                        eventDispatcher,
+                        watermarkDispatcher,
+                        partition,
+                        offsetContext,
+                        schema,
+                        metrics,
+                        errorHandler,
+                        redoLogSplit);
+            case INFINISPAN_REMOTE:
+                return new CDCRemoteInfinispanLogMinerEventProcessor(
+                        context,
+                        connectorConfig,
+                        jdbcConnection,
+                        eventDispatcher,
+                        watermarkDispatcher,
+                        partition,
+                        offsetContext,
+                        schema,
+                        metrics,
+                        errorHandler,
+                        redoLogSplit);
+            default:
+                throw new IllegalArgumentException(
+                        "not support this type of bufferType: " + bufferType);
         }
     }
 
     /**
-     * A {@link MemoryLogMinerEventProcessor} with enhanced processRow method to distinguish whether
-     * is bounded.
+     * A {@link MemoryLogMinerEventProcessor} with an enhanced {@code processRow} that stops the
+     * read at the split's high watermark.
      */
     public static class CDCMemoryLogMinerEventProcessor extends MemoryLogMinerEventProcessor {
+
         private final StreamSplit redoLogSplit;
         private final ErrorHandler errorHandler;
-
-        private ChangeEventSource.ChangeEventSourceContext context;
+        private final ChangeEventSource.ChangeEventSourceContext context;
         private final WatermarkDispatcher watermarkDispatcher;
 
         public CDCMemoryLogMinerEventProcessor(
@@ -134,7 +144,7 @@ public class EventProcessorFactory {
                 OraclePartition partition,
                 OracleOffsetContext offsetContext,
                 OracleDatabaseSchema schema,
-                OracleStreamingChangeEventSourceMetrics metrics,
+                LogMinerStreamingChangeEventSourceMetrics metrics,
                 ErrorHandler errorHandler,
                 StreamSplit redoLogSplit) {
             super(
@@ -155,7 +165,7 @@ public class EventProcessorFactory {
         @Override
         protected void processRow(OraclePartition partition, LogMinerEventRow row)
                 throws SQLException, InterruptedException {
-            if (reachEndingOffset(
+            if (BoundedRedoLogReader.reachEndingOffset(
                     partition, row, redoLogSplit, errorHandler, watermarkDispatcher, context)) {
                 return;
             }
@@ -164,15 +174,15 @@ public class EventProcessorFactory {
     }
 
     /**
-     * A {@link EmbeddedInfinispanLogMinerEventProcessor} with enhanced processRow method to
-     * distinguish whether is bounded.
+     * An {@link EmbeddedInfinispanLogMinerEventProcessor} with an enhanced {@code processRow} that
+     * stops the read at the split's high watermark.
      */
     public static class CDCEmbeddedInfinispanLogMinerEventProcessor
             extends EmbeddedInfinispanLogMinerEventProcessor {
+
         private final StreamSplit redoLogSplit;
         private final ErrorHandler errorHandler;
-
-        private ChangeEventSource.ChangeEventSourceContext context;
+        private final ChangeEventSource.ChangeEventSourceContext context;
         private final WatermarkDispatcher watermarkDispatcher;
 
         public CDCEmbeddedInfinispanLogMinerEventProcessor(
@@ -184,7 +194,7 @@ public class EventProcessorFactory {
                 OraclePartition partition,
                 OracleOffsetContext offsetContext,
                 OracleDatabaseSchema schema,
-                OracleStreamingChangeEventSourceMetrics metrics,
+                LogMinerStreamingChangeEventSourceMetrics metrics,
                 ErrorHandler errorHandler,
                 StreamSplit redoLogSplit) {
             super(
@@ -205,7 +215,7 @@ public class EventProcessorFactory {
         @Override
         protected void processRow(OraclePartition partition, LogMinerEventRow row)
                 throws SQLException, InterruptedException {
-            if (reachEndingOffset(
+            if (BoundedRedoLogReader.reachEndingOffset(
                     partition, row, redoLogSplit, errorHandler, watermarkDispatcher, context)) {
                 return;
             }
@@ -214,15 +224,15 @@ public class EventProcessorFactory {
     }
 
     /**
-     * A {@link CDCRemoteInfinispanLogMinerEventProcessor} with enhanced processRow method to
-     * distinguish whether is bounded.
+     * A {@link RemoteInfinispanLogMinerEventProcessor} with an enhanced {@code processRow} that
+     * stops the read at the split's high watermark.
      */
     public static class CDCRemoteInfinispanLogMinerEventProcessor
             extends RemoteInfinispanLogMinerEventProcessor {
+
         private final StreamSplit redoLogSplit;
         private final ErrorHandler errorHandler;
-
-        private ChangeEventSource.ChangeEventSourceContext context;
+        private final ChangeEventSource.ChangeEventSourceContext context;
         private final WatermarkDispatcher watermarkDispatcher;
 
         public CDCRemoteInfinispanLogMinerEventProcessor(
@@ -234,7 +244,7 @@ public class EventProcessorFactory {
                 OraclePartition partition,
                 OracleOffsetContext offsetContext,
                 OracleDatabaseSchema schema,
-                OracleStreamingChangeEventSourceMetrics metrics,
+                LogMinerStreamingChangeEventSourceMetrics metrics,
                 ErrorHandler errorHandler,
                 StreamSplit redoLogSplit) {
             super(
@@ -255,47 +265,11 @@ public class EventProcessorFactory {
         @Override
         protected void processRow(OraclePartition partition, LogMinerEventRow row)
                 throws SQLException, InterruptedException {
-            if (reachEndingOffset(
+            if (BoundedRedoLogReader.reachEndingOffset(
                     partition, row, redoLogSplit, errorHandler, watermarkDispatcher, context)) {
                 return;
             }
             super.processRow(partition, row);
         }
-    }
-
-    public static boolean reachEndingOffset(
-            OraclePartition partition,
-            LogMinerEventRow row,
-            StreamSplit redoLogSplit,
-            ErrorHandler errorHandler,
-            WatermarkDispatcher dispatcher,
-            ChangeEventSource.ChangeEventSourceContext context) {
-        // check do we need to stop for fetch redo log for snapshot split.
-        if (isBoundedRead(redoLogSplit)) {
-            final RedoLogOffset currentRedoLogOffset = new RedoLogOffset(row.getScn().longValue());
-            // reach the high watermark, the redo log fetcher should be finished
-            if (currentRedoLogOffset.isAtOrAfter(redoLogSplit.getEndingOffset())) {
-                // send redo log end event
-                try {
-                    dispatcher.dispatchWatermarkEvent(
-                            partition.getSourcePartition(),
-                            redoLogSplit,
-                            currentRedoLogOffset,
-                            WatermarkKind.END);
-                } catch (InterruptedException e) {
-                    LOG.error("Send signal event error.", e);
-                    errorHandler.setProducerThrowable(
-                            new DebeziumException("Error processing redo log signal event", e));
-                }
-                // tell fetcher the redo log task finished
-                ((StoppableChangeEventSourceContext) context).stopChangeEventSource();
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private static boolean isBoundedRead(StreamSplit redoLogSplit) {
-        return !RedoLogOffset.NO_STOPPING_OFFSET.equals(redoLogSplit.getEndingOffset());
     }
 }

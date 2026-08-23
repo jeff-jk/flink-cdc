@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.oracle.source.reader.fetch;
 
+import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.connectors.base.WatermarkDispatcher;
 import org.apache.flink.cdc.connectors.base.config.JdbcSourceConfig;
 import org.apache.flink.cdc.connectors.base.dialect.JdbcDataSourceDialect;
@@ -34,7 +35,10 @@ import org.apache.flink.cdc.connectors.oracle.source.meta.offset.RedoLogOffset;
 import org.apache.flink.cdc.connectors.oracle.source.utils.OracleUtils;
 import org.apache.flink.cdc.connectors.oracle.util.ChunkUtils;
 import org.apache.flink.table.types.logical.RowType;
+import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.bean.StandardBeanNames;
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.oracle.OracleChangeEventSourceMetricsFactory;
 import io.debezium.connector.oracle.OracleConnectorConfig;
@@ -42,11 +46,11 @@ import io.debezium.connector.oracle.OracleDatabaseSchema;
 import io.debezium.connector.oracle.OracleErrorHandler;
 import io.debezium.connector.oracle.OracleOffsetContext;
 import io.debezium.connector.oracle.OraclePartition;
-import io.debezium.connector.oracle.OracleStreamingChangeEventSourceMetrics;
 import io.debezium.connector.oracle.OracleTaskContext;
-import io.debezium.connector.oracle.OracleTopicSelector;
 import io.debezium.connector.oracle.SourceInfo;
+import io.debezium.connector.oracle.logminer.LogMinerChangeRecordEmitter;
 import io.debezium.connector.oracle.logminer.LogMinerOracleOffsetContextLoader;
+import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSourceMetrics;
 import io.debezium.data.Envelope;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
@@ -54,15 +58,22 @@ import io.debezium.pipeline.metrics.SnapshotChangeEventSourceMetrics;
 import io.debezium.pipeline.source.spi.EventMetadataProvider;
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.spi.Offsets;
+import io.debezium.processors.PostProcessorRegistryServiceProvider;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
-import io.debezium.schema.DataCollectionId;
-import io.debezium.schema.TopicSelector;
+import io.debezium.service.spi.ServiceRegistry;
+import io.debezium.snapshot.SnapshotLockProvider;
+import io.debezium.snapshot.SnapshotQueryProvider;
+import io.debezium.snapshot.SnapshotterService;
+import io.debezium.snapshot.SnapshotterServiceProvider;
+import io.debezium.spi.schema.DataCollectionId;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Collect;
+import io.debezium.util.Strings;
 import oracle.sql.ROWID;
 import org.apache.kafka.connect.data.Struct;
-import org.apache.kafka.connect.header.ConnectHeaders;
+import org.apache.kafka.connect.header.Header;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -88,8 +99,9 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
     private OraclePartition partition;
 
     private SnapshotChangeEventSourceMetrics<OraclePartition> snapshotChangeEventSourceMetrics;
-    private OracleStreamingChangeEventSourceMetrics streamingChangeEventSourceMetrics;
-    private TopicSelector<TableId> topicSelector;
+    private LogMinerStreamingChangeEventSourceMetrics streamingChangeEventSourceMetrics;
+    private TopicNamingStrategy<TableId> topicNamingStrategy;
+    private SnapshotterService snapshotterService;
     private JdbcSourceEventDispatcher<OraclePartition> dispatcher;
     private ChangeEventQueue<DataChangeEvent> queue;
     private OracleErrorHandler errorHandler;
@@ -105,21 +117,37 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
     public void configure(SourceSplitBase sourceSplitBase) {
         // initial stateful objects
         final OracleConnectorConfig connectorConfig = getDbzConnectorConfig();
-        this.topicSelector = OracleTopicSelector.defaultSelector(connectorConfig);
+        // Debezium 2.7 resolves the snapshotter through the service registry instead of a static
+        // SPI lookup. Flink bypasses BaseSourceTask, so the beans/providers
+        // BaseSourceTask#registerServiceProviders would install have to be registered here.
+        registerServiceProviders(connectorConfig);
+        this.snapshotterService =
+                connectorConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
+        this.topicNamingStrategy =
+                connectorConfig.getTopicNamingStrategy(CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
         EmbeddedFlinkDatabaseHistory.registerHistory(
                 sourceConfig
                         .getDbzConfiguration()
                         .getString(EmbeddedFlinkDatabaseHistory.DATABASE_HISTORY_INSTANCE_NAME),
                 sourceSplitBase.getTableSchemas().values());
+        // Debezium 2.7: OracleTaskContext takes the connector config and the schema, so the schema
+        // is built first and the task context second. (At 3.6 the dependency runs the other way:
+        // OracleDatabaseSchema takes the task context, and OracleTaskContext takes a raw
+        // Configuration.)
         this.databaseSchema = OracleUtils.createOracleDatabaseSchema(connectorConfig, connection);
+        this.taskContext = new OracleTaskContext(connectorConfig, databaseSchema);
         // todo logMiner or xStream
         this.offsetContext =
                 loadStartingOffsetState(
                         new LogMinerOracleOffsetContextLoader(connectorConfig), sourceSplitBase);
-        this.partition = new OraclePartition(connectorConfig.getLogicalName());
+        // Mirrors OraclePartition.Provider#getPartitions in Debezium 2.7.
+        this.partition =
+                new OraclePartition(
+                        connectorConfig.getLogicalName(),
+                        Strings.isNullOrBlank(connectorConfig.getPdbName())
+                                ? connectorConfig.getDatabaseName()
+                                : connectorConfig.getPdbName());
         validateAndLoadDatabaseHistory(offsetContext, databaseSchema);
-
-        this.taskContext = new OracleTaskContext(connectorConfig, databaseSchema);
         final int queueSize =
                 sourceSplitBase.isSnapshotSplit()
                         ? getSourceConfig().getSplitSize()
@@ -140,7 +168,7 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
         this.dispatcher =
                 new JdbcSourceEventDispatcher<>(
                         connectorConfig,
-                        topicSelector,
+                        topicNamingStrategy,
                         databaseSchema,
                         queue,
                         connectorConfig.getTableFilters().dataCollectionFilter(),
@@ -149,18 +177,15 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
                         schemaNameAdjuster,
                         new OracleSchemaChangeEventHandler());
 
+        this.streamingChangeEventSourceMetrics =
+                new LogMinerStreamingChangeEventSourceMetrics(
+                        taskContext, queue, metadataProvider, connectorConfig);
         final OracleChangeEventSourceMetricsFactory changeEventSourceMetricsFactory =
-                new OracleChangeEventSourceMetricsFactory(
-                        new OracleStreamingChangeEventSourceMetrics(
-                                taskContext, queue, metadataProvider, connectorConfig));
+                new OracleChangeEventSourceMetricsFactory(streamingChangeEventSourceMetrics);
         this.snapshotChangeEventSourceMetrics =
                 changeEventSourceMetricsFactory.getSnapshotMetrics(
                         taskContext, queue, metadataProvider);
-        this.streamingChangeEventSourceMetrics =
-                (OracleStreamingChangeEventSourceMetrics)
-                        changeEventSourceMetricsFactory.getStreamingMetrics(
-                                taskContext, queue, metadataProvider);
-        this.errorHandler = new OracleErrorHandler(connectorConfig, queue);
+        this.errorHandler = new OracleErrorHandler(connectorConfig, queue, null);
     }
 
     @Override
@@ -170,6 +195,10 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
 
     public OracleSourceConnection getConnection() {
         return connection;
+    }
+
+    public SnapshotterService getSnapshotterService() {
+        return snapshotterService;
     }
 
     @Override
@@ -186,7 +215,7 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
         return snapshotChangeEventSourceMetrics;
     }
 
-    public OracleStreamingChangeEventSourceMetrics getStreamingChangeEventSourceMetrics() {
+    public LogMinerStreamingChangeEventSourceMetrics getStreamingChangeEventSourceMetrics() {
         return streamingChangeEventSourceMetrics;
     }
 
@@ -214,10 +243,9 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
 
         // RowId is chunk key column by default, compare RowId
         if (splitKeyType.getFieldNames().contains(ROWID.class.getSimpleName())) {
-            ConnectHeaders headers = (ConnectHeaders) record.headers();
             ROWID rowId = null;
             try {
-                rowId = new ROWID(headers.iterator().next().value().toString());
+                rowId = new ROWID(extractRowId(record));
             } catch (SQLException e) {
                 LOG.error("{} can not convert to RowId", record);
             }
@@ -228,6 +256,39 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
             Object[] key = SplitKeyUtils.getSplitKey(splitKeyType, record, getSchemaNameAdjuster());
             return SplitKeyUtils.splitKeyRangeContains(key, splitStart, splitEnd);
         }
+    }
+
+    /**
+     * Reads the Oracle ROWID that {@link LogMinerChangeRecordEmitter} attaches to every streamed
+     * change record.
+     *
+     * <p>Looked up <em>by name</em>. This used to be {@code ((ConnectHeaders)
+     * record.headers()).iterator().next().value()}, which relies on the ROWID being the only
+     * header, or at least the first one. That is not a contract Debezium offers: {@code
+     * RelationalChangeRecordEmitter#emitUpdateAsPrimaryKeyChangeRecord} adds {@code
+     * __debezium.newkey}/{@code __debezium.oldkey} to the same header set. Position happens to
+     * still work at 2.7.4; naming makes it not matter, and keeps working if Debezium ever adds a
+     * header of its own (3.x does, via {@code DebeziumHeaderProducer}).
+     *
+     * @throws FlinkRuntimeException if the header is absent. That means {@link
+     *     LogMinerChangeRecordEmitter#getEmitConnectHeaders()} could not read a ROWID off the
+     *     offset context — the one condition under which a ROWID-keyed split cannot be evaluated.
+     *     Previously the same situation surfaced as a bare {@link java.util.NoSuchElementException}
+     *     from the iterator, which named neither the record nor the missing header.
+     */
+    @VisibleForTesting
+    static String extractRowId(SourceRecord record) {
+        for (Header header : record.headers()) {
+            if (LogMinerChangeRecordEmitter.ROWID_HEADER.equals(header.key())
+                    && header.value() != null) {
+                return header.value().toString();
+            }
+        }
+        throw new FlinkRuntimeException(
+                String.format(
+                        "Change record carries no '%s' header, so it cannot be matched against the"
+                                + " snapshot split's ROWID range. Record: %s",
+                        LogMinerChangeRecordEmitter.ROWID_HEADER, record));
     }
 
     @Override
@@ -283,7 +344,31 @@ public class OracleSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
     private void validateAndLoadDatabaseHistory(
             OracleOffsetContext offset, OracleDatabaseSchema schema) {
         schema.initializeStorage();
+        // Debezium 2.7: HistorizedRelationalDatabaseSchema#recover does not declare
+        // InterruptedException; the declaration (and the interrupt handling it needs) arrives
+        // with 3.x.
         schema.recover(Offsets.of(partition, offset));
+    }
+
+    /**
+     * Registers the Debezium service providers on the config's {@link ServiceRegistry}, mirroring
+     * what {@code BaseSourceTask#registerServiceProviders} does for the Kafka Connect runtime.
+     * Debezium 2.7 resolves the Snapshotter and the post-processor registry through this registry.
+     *
+     * <p>The three 3.x-only providers (DebeziumHeaderProducer, CustomConverter, QueueProvider) and
+     * {@code StandardBeanNames.CDC_SOURCE_TASK_CONTEXT} do not exist at 2.7.4, so neither does the
+     * task-context bean registration the 3.6 target needed. This matches {@code
+     * Db2ObjectUtils#registerServiceProviders} and {@code
+     * SqlServerObjectUtils#registerServiceProviders}.
+     */
+    private static void registerServiceProviders(OracleConnectorConfig config) {
+        config.getBeanRegistry().add(StandardBeanNames.CONFIGURATION, config.getConfig());
+        config.getBeanRegistry().add(StandardBeanNames.CONNECTOR_CONFIG, config);
+        ServiceRegistry registry = config.getServiceRegistry();
+        registry.registerServiceProvider(new PostProcessorRegistryServiceProvider());
+        registry.registerServiceProvider(new SnapshotLockProvider());
+        registry.registerServiceProvider(new SnapshotQueryProvider());
+        registry.registerServiceProvider(new SnapshotterServiceProvider());
     }
 
     /** Copied from debezium for accessing here. */
