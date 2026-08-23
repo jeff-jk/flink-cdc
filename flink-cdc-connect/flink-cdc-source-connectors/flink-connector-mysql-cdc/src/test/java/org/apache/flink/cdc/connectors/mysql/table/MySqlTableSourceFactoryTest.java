@@ -280,7 +280,7 @@ class MySqlTableSourceFactoryTest {
         options.put("server-id", "4321");
         options.put("server-time-zone", "Asia/Shanghai");
         options.put("scan.newly-added-table.enabled", "true");
-        options.put("debezium.snapshot.mode", "never");
+        options.put("debezium.snapshot.mode", "no_data");
         options.put("debezium.offset.flush.interval.ms", "3000");
         options.put("debezium.tombstones.on.delete", "true");
         options.put("debezium.test", "test");
@@ -293,7 +293,7 @@ class MySqlTableSourceFactoryTest {
 
         DynamicTableSource actualSource = createTableSource(options);
         Properties dbzProperties = new Properties();
-        dbzProperties.put("snapshot.mode", "never");
+        dbzProperties.put("snapshot.mode", "no_data");
         dbzProperties.put("offset.flush.interval.ms", "3000");
         dbzProperties.put("tombstones.on.delete", "true");
         dbzProperties.put("test", "test");

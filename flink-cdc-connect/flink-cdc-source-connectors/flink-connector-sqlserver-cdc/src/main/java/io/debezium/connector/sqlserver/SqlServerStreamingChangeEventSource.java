@@ -3,33 +3,42 @@
  *
  * Licensed under the Apache Software License version 2.0, available at http://www.apache.org/licenses/LICENSE-2.0
  */
-
 package io.debezium.connector.sqlserver;
 
-import io.debezium.connector.sqlserver.SqlServerConnectorConfig.SnapshotMode;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
+import io.debezium.pipeline.notification.Notification;
+import io.debezium.pipeline.notification.NotificationService;
+import io.debezium.pipeline.source.spi.ChangeTableResultSet;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
 import io.debezium.relational.ChangeTable;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.schema.SchemaChangeEvent.SchemaChangeEventType;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
 import io.debezium.util.ElapsedTimeStrategy;
 import io.debezium.util.Metronome;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Optional;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
@@ -37,12 +46,19 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * Copied from Debezium project(1.9.8.final) to add method {@link
- * SqlServerStreamingChangeEventSource#afterHandleLsn(SqlServerPartition, Lsn)}. Also implemented
- * {@link SqlServerStreamingChangeEventSource#execute(ChangeEventSourceContext, SqlServerPartition,
- * SqlServerOffsetContext)}. A {@link StreamingChangeEventSource} based on SQL Server change data
- * capture functionality. A main loop polls database DDL change and change data tables and turns
- * them into change events.
+ * Copied from Debezium project (v3.6.1.Final) with two Flink CDC patches:
+ *
+ * <ul>
+ *   <li>{@code execute(...)} is implemented as a poll loop over {@code executeIteration(...)}
+ *       instead of throwing {@code UnsupportedOperationException}; Flink CDC drives the streaming
+ *       source directly and does not use Debezium's {@code ChangeEventSourceCoordinator}.
+ *   <li>an {@code afterHandleLsn(partition, toLsn)} extension point is invoked after every
+ *       processed LSN batch so that Flink CDC's bounded (backfill) stream split can stop once the
+ *       split's ending offset has been reached.
+ * </ul>
+ *
+ * <p>A {@link StreamingChangeEventSource} based on SQL Server change data capture functionality. A
+ * main loop polls database DDL change and change data tables and turns them into change events.
  *
  * <p>The connector uses CDC functionality of SQL Server that is implemented as as a process that
  * monitors source table and write changes from the table into the change table.
@@ -58,6 +74,8 @@ import java.util.stream.Collectors;
  * table. It decides which table is the new one depending on LSNs stored in them. The loop streams
  * changes from the older table till there are events in new table with the LSN larger than in the
  * old one. Then the change table is switched and streaming is executed from the new one.
+ *
+ * @author Jiri Pechanec
  */
 public class SqlServerStreamingChangeEventSource
         implements StreamingChangeEventSource<SqlServerPartition, SqlServerOffsetContext> {
@@ -70,6 +88,8 @@ public class SqlServerStreamingChangeEventSource
 
     private static final Duration DEFAULT_INTERVAL_BETWEEN_COMMITS = Duration.ofMinutes(1);
     private static final int INTERVAL_BETWEEN_COMMITS_BASED_ON_POLL_FACTOR = 3;
+    private static final int
+            INTERVAL_BETWEEN_TRANSACTION_END_CHECKS_BASED_ON_CDC_CAPTURE_POLL_FACTOR = 2;
 
     /** Connection used for reading CDC tables. */
     private final SqlServerConnection dataConnection;
@@ -88,11 +108,21 @@ public class SqlServerStreamingChangeEventSource
     private final Clock clock;
     private final SqlServerDatabaseSchema schema;
     private final Duration pollInterval;
+    private final Duration endTransactionTimerDelay;
+    private final SnapshotterService snapshotterService;
     private final SqlServerConnectorConfig connectorConfig;
 
     private final ElapsedTimeStrategy pauseBetweenCommits;
     private final Map<SqlServerPartition, SqlServerStreamingExecutionContext>
             streamingExecutionContexts;
+    private final Map<SqlServerPartition, Set<SqlServerChangeTable>> changeTablesWithKnownStopLsn =
+            new HashMap<>();
+
+    private ElapsedTimeStrategy endTransactionTimer;
+    private boolean checkAgent;
+    private SqlServerOffsetContext effectiveOffset;
+    private final NotificationService<SqlServerPartition, SqlServerOffsetContext>
+            notificationService;
 
     public SqlServerStreamingChangeEventSource(
             SqlServerConnectorConfig connectorConfig,
@@ -101,7 +131,9 @@ public class SqlServerStreamingChangeEventSource
             EventDispatcher<SqlServerPartition, TableId> dispatcher,
             ErrorHandler errorHandler,
             Clock clock,
-            SqlServerDatabaseSchema schema) {
+            SqlServerDatabaseSchema schema,
+            NotificationService<SqlServerPartition, SqlServerOffsetContext> notificationService,
+            SnapshotterService snapshotterService) {
         this.connectorConfig = connectorConfig;
         this.dataConnection = dataConnection;
         this.metadataConnection = metadataConnection;
@@ -109,7 +141,14 @@ public class SqlServerStreamingChangeEventSource
         this.errorHandler = errorHandler;
         this.clock = clock;
         this.schema = schema;
+        this.notificationService = notificationService;
         this.pollInterval = connectorConfig.getPollInterval();
+        this.endTransactionTimerDelay =
+                metadataConnection
+                        .getCdcCapturePollingInterval()
+                        .multipliedBy(
+                                INTERVAL_BETWEEN_TRANSACTION_END_CHECKS_BASED_ON_CDC_CAPTURE_POLL_FACTOR);
+        this.snapshotterService = snapshotterService;
         final Duration intervalBetweenCommitsBasedOnPoll =
                 this.pollInterval.multipliedBy(INTERVAL_BETWEEN_COMMITS_BASED_ON_POLL_FACTOR);
         this.pauseBetweenCommits =
@@ -120,8 +159,17 @@ public class SqlServerStreamingChangeEventSource
                                         > 0
                                 ? DEFAULT_INTERVAL_BETWEEN_COMMITS.toMillis()
                                 : intervalBetweenCommitsBasedOnPoll.toMillis());
-        this.pauseBetweenCommits.hasElapsed();
         this.streamingExecutionContexts = new HashMap<>();
+        this.checkAgent = true;
+    }
+
+    @Override
+    public void init(SqlServerOffsetContext offsetContext) {
+        this.effectiveOffset =
+                offsetContext == null
+                        ? new SqlServerOffsetContext(
+                                connectorConfig, TxLogPosition.NULL, null, false)
+                        : offsetContext;
     }
 
     @Override
@@ -130,18 +178,17 @@ public class SqlServerStreamingChangeEventSource
             SqlServerPartition partition,
             SqlServerOffsetContext offsetContext)
             throws InterruptedException {
+        // FLINK CDC PATCH: vanilla Debezium throws UnsupportedOperationException here because the
+        // SQL Server connector is driven iteration-by-iteration by the coordinator. Flink CDC owns
+        // the loop, so implement it here.
         final Metronome metronome = Metronome.sleeper(pollInterval, clock);
-
         LOGGER.info("Starting streaming");
-
         while (context.isRunning()) {
             boolean streamedEvents = executeIteration(context, partition, offsetContext);
-
             if (!streamedEvents) {
                 metronome.pause();
             }
         }
-
         LOGGER.info("Finished streaming");
     }
 
@@ -149,14 +196,18 @@ public class SqlServerStreamingChangeEventSource
     public boolean executeIteration(
             ChangeEventSourceContext context,
             SqlServerPartition partition,
-            SqlServerOffsetContext offsetContext)
-            throws InterruptedException {
-        if (connectorConfig.getSnapshotMode().equals(SnapshotMode.INITIAL_ONLY)) {
-            LOGGER.info("Streaming is not enabled in current configuration");
+            SqlServerOffsetContext offsetContext) {
+
+        if (!snapshotterService.getSnapshotter().shouldStream()) {
+            LOGGER.info(
+                    "Streaming is disabled for snapshot mode {}",
+                    snapshotterService.getSnapshotter().name());
             return false;
         }
 
         final String databaseName = partition.getDatabaseName();
+
+        this.effectiveOffset = offsetContext;
 
         try {
             final SqlServerStreamingExecutionContext streamingExecutionContext =
@@ -164,7 +215,7 @@ public class SqlServerStreamingChangeEventSource
                             partition,
                             new SqlServerStreamingExecutionContext(
                                     new PriorityQueue<>(
-                                            (x, y) -> x.getStopLsn().compareTo(y.getStopLsn())),
+                                            Comparator.comparing(SqlServerChangeTable::getStopLsn)),
                                     new AtomicReference<>(),
                                     offsetContext.getChangePosition(),
                                     new AtomicBoolean(false),
@@ -197,25 +248,59 @@ public class SqlServerStreamingChangeEventSource
                     streamingExecutionContext.getLastProcessedPosition();
 
             if (context.isRunning()) {
-                commitTransaction();
-                final Lsn toLsn =
-                        getToLsn(
-                                dataConnection,
-                                databaseName,
-                                lastProcessedPosition,
-                                maxTransactionsPerIteration);
+                Lsn toLsn;
+                // Recover before iteration state mutates: a connection idle-killed during long
+                // schema
+                // recovery surfaces here on the first DB call. Refresh only the broken side and
+                // retry
+                // once so streaming resumes instead of failing the task.
+                try {
+                    commitTransaction();
+                    endTransaction(partition, offsetContext.getSourceTime());
+                    toLsn =
+                            getToLsn(
+                                    dataConnection,
+                                    databaseName,
+                                    lastProcessedPosition,
+                                    maxTransactionsPerIteration);
+                } catch (SQLException e) {
+                    recoverStaleConnections(e, databaseName);
+                    toLsn =
+                            getToLsn(
+                                    dataConnection,
+                                    databaseName,
+                                    lastProcessedPosition,
+                                    maxTransactionsPerIteration);
+                }
 
                 // Shouldn't happen if the agent is running, but it is better to guard against such
                 // situation
                 if (!toLsn.isAvailable()) {
-                    LOGGER.warn(
-                            "No maximum LSN recorded in the database; please ensure that the SQL Server Agent is running");
+                    if (checkAgent) {
+                        try {
+                            if (!dataConnection.isAgentRunning(databaseName)) {
+                                LOGGER.error(
+                                        "No maximum LSN recorded in the database; SQL Server Agent is not running");
+                            }
+                        } catch (SQLException e) {
+                            LOGGER.warn(
+                                    "No maximum LSN recorded in the database; this may happen if there are no changes recorded in the change table yet or "
+                                            + "low activity database where the cdc clean up job periodically clears entries from the cdc tables. "
+                                            + "Otherwise, this may be an indication that the SQL Server Agent is not running. "
+                                            + "You should follow the documentation on how to configure SQL Server Agent running status query.");
+                            LOGGER.warn("Cannot query the status of the SQL Server Agent", e);
+                        }
+                        checkAgent = false;
+                    }
                     return false;
+                } else if (!checkAgent) {
+                    checkAgent = true;
                 }
                 // There is no change in the database
                 if (toLsn.compareTo(lastProcessedPosition.getCommitLsn()) <= 0
                         && streamingExecutionContext.getShouldIncreaseFromLsn()) {
                     LOGGER.debug("No change in the database");
+                    dispatcher.dispatchHeartbeatEvent(partition, offsetContext);
                     return false;
                 }
 
@@ -242,217 +327,201 @@ public class SqlServerStreamingChangeEventSource
                             schemaChangeCheckpoints.add(table);
                         }
                     }
+                    collectChangeTablesWithKnownStopLsn(partition, tables);
                 }
                 if (tablesSlot.get() == null) {
                     tablesSlot.set(getChangeTablesToQuery(partition, offsetContext, toLsn));
+                    collectChangeTablesWithKnownStopLsn(partition, tablesSlot.get());
                 }
+
+                SqlServerChangeTablePointer[] changeTables = new SqlServerChangeTablePointer[] {};
                 try {
-                    dataConnection.getChangesForTables(
-                            databaseName,
-                            tablesSlot.get(),
-                            fromLsn,
-                            toLsn,
-                            resultSets -> {
-                                long eventSerialNoInInitialTx = 1;
-                                final int tableCount = resultSets.length;
-                                final SqlServerChangeTablePointer[] changeTables =
-                                        new SqlServerChangeTablePointer[tableCount];
-                                final SqlServerChangeTable[] tables = tablesSlot.get();
+                    long eventSerialNoInInitialTx = 1;
+                    final SqlServerChangeTable[] tables = tablesSlot.get();
+                    changeTables = new SqlServerChangeTablePointer[tables.length];
 
-                                for (int i = 0; i < tableCount; i++) {
-                                    changeTables[i] =
-                                            new SqlServerChangeTablePointer(
-                                                    tables[i],
-                                                    resultSets[i],
-                                                    connectorConfig.getSourceTimestampMode());
-                                    changeTables[i].next();
-                                }
+                    for (int i = 0; i < tables.length; i++) {
+                        changeTables[i] =
+                                new SqlServerChangeTablePointer(
+                                        tables[i],
+                                        dataConnection,
+                                        fromLsn,
+                                        toLsn,
+                                        connectorConfig.getStreamingFetchSize());
+                        changeTables[i].next();
+                    }
 
-                                for (; ; ) {
-                                    SqlServerChangeTablePointer tableWithSmallestLsn = null;
-                                    for (SqlServerChangeTablePointer changeTable : changeTables) {
-                                        if (changeTable.isCompleted()) {
-                                            continue;
-                                        }
-                                        if (tableWithSmallestLsn == null
-                                                || changeTable.compareTo(tableWithSmallestLsn)
-                                                        < 0) {
-                                            tableWithSmallestLsn = changeTable;
-                                        }
-                                    }
-                                    if (tableWithSmallestLsn == null) {
-                                        // No more LSNs available
-                                        break;
-                                    }
+                    boolean anyData = false;
+                    resetEndTransactionTimer();
+                    for (; ; ) {
+                        SqlServerChangeTablePointer tableWithSmallestLsn = null;
+                        for (SqlServerChangeTablePointer changeTable : changeTables) {
+                            if (changeTable.isCompleted()) {
+                                continue;
+                            }
+                            if (tableWithSmallestLsn == null
+                                    || changeTable.compareTo(tableWithSmallestLsn) < 0) {
+                                tableWithSmallestLsn = changeTable;
+                            }
+                        }
+                        if (tableWithSmallestLsn == null) {
+                            // No more LSNs available
+                            break;
+                        }
 
-                                    if (!(tableWithSmallestLsn.getChangePosition().isAvailable()
-                                            && tableWithSmallestLsn
-                                                    .getChangePosition()
-                                                    .getInTxLsn()
-                                                    .isAvailable())) {
-                                        LOGGER.error(
-                                                "Skipping change {} as its LSN is NULL which is not expected",
-                                                tableWithSmallestLsn);
-                                        tableWithSmallestLsn.next();
-                                        continue;
-                                    }
+                        if (!(tableWithSmallestLsn.getChangePosition().isAvailable()
+                                && tableWithSmallestLsn
+                                        .getChangePosition()
+                                        .getInTxLsn()
+                                        .isAvailable())) {
+                            LOGGER.error(
+                                    "Skipping change {} as its LSN is NULL which is not expected",
+                                    tableWithSmallestLsn);
+                            tableWithSmallestLsn.next();
+                            continue;
+                        }
 
-                                    if (tableWithSmallestLsn.isNewTransaction()
-                                            && changesStoppedBeingMonotonic.get()) {
-                                        LOGGER.info(
-                                                "Resetting changesStoppedBeingMonotonic as transaction changes");
-                                        changesStoppedBeingMonotonic.set(false);
-                                    }
+                        if (tableWithSmallestLsn.isNewTransaction()
+                                && changesStoppedBeingMonotonic.get()) {
+                            LOGGER.info(
+                                    "Resetting changesStoppedBeingMonotonic as transaction changes");
+                            changesStoppedBeingMonotonic.set(false);
+                        }
 
-                                    // After restart for changes that are not monotonic to avoid
-                                    // data loss
-                                    if (tableWithSmallestLsn
-                                            .isCurrentPositionSmallerThanPreviousPosition()) {
-                                        LOGGER.info(
-                                                "Disabling skipping changes due to not monotonic order of changes");
-                                        changesStoppedBeingMonotonic.set(true);
-                                    }
+                        // After restart for changes that are not monotonic to avoid data loss
+                        if (tableWithSmallestLsn.isCurrentPositionSmallerThanPreviousPosition()) {
+                            LOGGER.info(
+                                    "Disabling skipping changes due to not monotonic order of changes");
+                            changesStoppedBeingMonotonic.set(true);
+                        }
 
-                                    // After restart for changes that were executed before the last
-                                    // committed offset
-                                    if (!changesStoppedBeingMonotonic.get()
-                                            && tableWithSmallestLsn
-                                                            .getChangePosition()
-                                                            .compareTo(lastProcessedPositionOnStart)
-                                                    < 0) {
-                                        LOGGER.info(
-                                                "Skipping change {} as its position is smaller than the last recorded position {}",
-                                                tableWithSmallestLsn,
-                                                lastProcessedPositionOnStart);
-                                        tableWithSmallestLsn.next();
-                                        continue;
-                                    }
-                                    // After restart for change that was the last committed and
-                                    // operations in it before the last committed offset
-                                    if (!changesStoppedBeingMonotonic.get()
-                                            && tableWithSmallestLsn
-                                                            .getChangePosition()
-                                                            .compareTo(lastProcessedPositionOnStart)
-                                                    == 0
-                                            && eventSerialNoInInitialTx
-                                                    <= lastProcessedEventSerialNoOnStart) {
-                                        LOGGER.info(
-                                                "Skipping change {} as its order in the transaction {} is smaller than or equal to the last recorded operation {}[{}]",
-                                                tableWithSmallestLsn,
-                                                eventSerialNoInInitialTx,
-                                                lastProcessedPositionOnStart,
-                                                lastProcessedEventSerialNoOnStart);
-                                        eventSerialNoInInitialTx++;
-                                        tableWithSmallestLsn.next();
-                                        continue;
-                                    }
-                                    if (tableWithSmallestLsn
-                                                    .getChangeTable()
-                                                    .getStopLsn()
-                                                    .isAvailable()
-                                            && tableWithSmallestLsn
-                                                            .getChangeTable()
-                                                            .getStopLsn()
-                                                            .compareTo(
-                                                                    tableWithSmallestLsn
-                                                                            .getChangePosition()
-                                                                            .getCommitLsn())
-                                                    <= 0) {
-                                        LOGGER.debug(
-                                                "Skipping table change {} as its stop LSN is smaller than the last recorded LSN {}",
-                                                tableWithSmallestLsn,
-                                                tableWithSmallestLsn.getChangePosition());
-                                        tableWithSmallestLsn.next();
-                                        continue;
-                                    }
-                                    LOGGER.trace("Processing change {}", tableWithSmallestLsn);
-                                    LOGGER.trace(
-                                            "Schema change checkpoints {}",
-                                            schemaChangeCheckpoints);
-                                    if (!schemaChangeCheckpoints.isEmpty()) {
-                                        if (tableWithSmallestLsn
-                                                        .getChangePosition()
-                                                        .getCommitLsn()
-                                                        .compareTo(
-                                                                schemaChangeCheckpoints
-                                                                        .peek()
-                                                                        .getStartLsn())
-                                                >= 0) {
-                                            migrateTable(
-                                                    partition,
-                                                    schemaChangeCheckpoints,
-                                                    offsetContext);
-                                        }
-                                    }
-                                    final TableId tableId =
-                                            tableWithSmallestLsn
-                                                    .getChangeTable()
-                                                    .getSourceTableId();
-                                    final int operation = tableWithSmallestLsn.getOperation();
-                                    final Object[] data = tableWithSmallestLsn.getData();
+                        // After restart for changes that were executed before the last committed
+                        // offset
+                        if (!changesStoppedBeingMonotonic.get()
+                                && tableWithSmallestLsn
+                                                .getChangePosition()
+                                                .compareTo(lastProcessedPositionOnStart)
+                                        < 0) {
+                            LOGGER.info(
+                                    "Skipping change {} as its position is smaller than the last recorded position {}",
+                                    tableWithSmallestLsn,
+                                    lastProcessedPositionOnStart);
+                            tableWithSmallestLsn.next();
+                            continue;
+                        }
+                        // After restart for change that was the last committed and operations in it
+                        // before the last committed offset
+                        if (!changesStoppedBeingMonotonic.get()
+                                && tableWithSmallestLsn
+                                                .getChangePosition()
+                                                .compareTo(lastProcessedPositionOnStart)
+                                        == 0
+                                && eventSerialNoInInitialTx <= lastProcessedEventSerialNoOnStart) {
+                            LOGGER.info(
+                                    "Skipping change {} as its order in the transaction {} is smaller than or equal to the last recorded operation {}[{}]",
+                                    tableWithSmallestLsn,
+                                    eventSerialNoInInitialTx,
+                                    lastProcessedPositionOnStart,
+                                    lastProcessedEventSerialNoOnStart);
+                            eventSerialNoInInitialTx++;
+                            tableWithSmallestLsn.next();
+                            continue;
+                        }
+                        if (tableWithSmallestLsn.getChangeTable().getStopLsn().isAvailable()
+                                && tableWithSmallestLsn
+                                                .getChangeTable()
+                                                .getStopLsn()
+                                                .compareTo(
+                                                        tableWithSmallestLsn
+                                                                .getChangePosition()
+                                                                .getCommitLsn())
+                                        <= 0) {
+                            LOGGER.debug(
+                                    "Skipping table change {} as its stop LSN is smaller than the last recorded LSN {}",
+                                    tableWithSmallestLsn,
+                                    tableWithSmallestLsn.getChangePosition());
+                            tableWithSmallestLsn.next();
+                            continue;
+                        }
+                        LOGGER.trace("Processing change {}", tableWithSmallestLsn);
+                        anyData = true;
+                        LOGGER.trace("Schema change checkpoints {}", schemaChangeCheckpoints);
+                        if (!schemaChangeCheckpoints.isEmpty()) {
+                            if (tableWithSmallestLsn
+                                            .getChangePosition()
+                                            .getCommitLsn()
+                                            .compareTo(schemaChangeCheckpoints.peek().getStartLsn())
+                                    >= 0) {
+                                migrateTable(partition, schemaChangeCheckpoints, offsetContext);
+                            }
+                        }
+                        final TableId tableId =
+                                tableWithSmallestLsn.getChangeTable().getSourceTableId();
+                        final int operation = tableWithSmallestLsn.getOperation();
+                        final Object[] data = tableWithSmallestLsn.getData();
 
-                                    // UPDATE consists of two consecutive events, first event
-                                    // contains
-                                    // the row before it was updated and the second the row after
-                                    // it was updated
-                                    int eventCount = 1;
-                                    if (operation
-                                            == SqlServerChangeRecordEmitter.OP_UPDATE_BEFORE) {
-                                        if (!tableWithSmallestLsn.next()
-                                                || tableWithSmallestLsn.getOperation()
-                                                        != SqlServerChangeRecordEmitter
-                                                                .OP_UPDATE_AFTER) {
-                                            throw new IllegalStateException(
-                                                    "The update before event at "
-                                                            + tableWithSmallestLsn
-                                                                    .getChangePosition()
-                                                            + " for table "
-                                                            + tableId
-                                                            + " was not followed by after event.\n Please report this as a bug together with a events around given LSN.");
-                                        }
-                                        eventCount = 2;
-                                    }
-                                    final Object[] dataNext =
-                                            (operation
-                                                            == SqlServerChangeRecordEmitter
-                                                                    .OP_UPDATE_BEFORE)
-                                                    ? tableWithSmallestLsn.getData()
-                                                    : null;
+                        // UPDATE consists of two consecutive events, first event contains
+                        // the row before it was updated and the second the row after
+                        // it was updated
+                        int eventCount = 1;
+                        if (operation == SqlServerChangeRecordEmitter.OP_UPDATE_BEFORE) {
+                            if (!tableWithSmallestLsn.next()
+                                    || tableWithSmallestLsn.getOperation()
+                                            != SqlServerChangeRecordEmitter.OP_UPDATE_AFTER) {
+                                throw new IllegalStateException(
+                                        "The update before event at "
+                                                + tableWithSmallestLsn.getChangePosition()
+                                                + " for table "
+                                                + tableId
+                                                + " was not followed by after event.\n Please report this as a bug together with a events around given LSN.");
+                            }
+                            eventCount = 2;
+                        }
+                        final Object[] dataNext =
+                                (operation == SqlServerChangeRecordEmitter.OP_UPDATE_BEFORE)
+                                        ? tableWithSmallestLsn.getData()
+                                        : null;
 
-                                    offsetContext.setChangePosition(
-                                            tableWithSmallestLsn.getChangePosition(), eventCount);
-                                    offsetContext.event(
-                                            tableWithSmallestLsn
-                                                    .getChangeTable()
-                                                    .getSourceTableId(),
-                                            connectorConfig
-                                                    .getSourceTimestampMode()
-                                                    .getTimestamp(
-                                                            clock,
-                                                            tableWithSmallestLsn.getResultSet()));
+                        final ResultSet resultSet = tableWithSmallestLsn.getResultSet();
+                        offsetContext.setChangePosition(
+                                tableWithSmallestLsn.getChangePosition(), eventCount);
+                        offsetContext.event(
+                                tableWithSmallestLsn.getChangeTable().getSourceTableId(),
+                                resultSet
+                                        .getTimestamp(resultSet.getMetaData().getColumnCount())
+                                        .toInstant());
 
-                                    dispatcher.dispatchDataChangeEvent(
-                                            partition,
-                                            tableId,
-                                            new SqlServerChangeRecordEmitter(
-                                                    partition,
-                                                    offsetContext,
-                                                    operation,
-                                                    data,
-                                                    dataNext,
-                                                    clock));
-                                    tableWithSmallestLsn.next();
-                                }
-                            });
+                        dispatcher.dispatchDataChangeEvent(
+                                partition,
+                                tableId,
+                                new SqlServerChangeRecordEmitter(
+                                        partition,
+                                        offsetContext,
+                                        operation,
+                                        data,
+                                        dataNext,
+                                        clock,
+                                        connectorConfig));
+                        tableWithSmallestLsn.next();
+                    }
                     streamingExecutionContext.setLastProcessedPosition(
                             TxLogPosition.valueOf(toLsn));
                     // Terminate the transaction otherwise CDC could not be disabled for tables
                     dataConnection.rollback();
-                    // Determine whether to continue streaming in sqlserver cdc snapshot phase
+                    if (!anyData) {
+                        offsetContext.setChangePosition(TxLogPosition.valueOf(toLsn), 0);
+                        dispatcher.dispatchHeartbeatEvent(partition, offsetContext);
+                    }
+                    // FLINK CDC PATCH: determine whether to continue streaming in the SQL Server
+                    // CDC snapshot (backfill) phase.
                     afterHandleLsn(partition, toLsn);
                 } catch (SQLException e) {
                     tablesSlot.set(
                             processErrorFromChangeTableQuery(databaseName, e, tablesSlot.get()));
+                } finally {
+                    Arrays.stream(changeTables)
+                            .filter(Objects::nonNull)
+                            .forEach(ChangeTableResultSet::close);
                 }
             }
         } catch (Exception e) {
@@ -460,6 +529,25 @@ public class SqlServerStreamingChangeEventSource
         }
 
         return true;
+    }
+
+    @Override
+    public SqlServerOffsetContext getOffsetContext() {
+        return effectiveOffset;
+    }
+
+    private void collectChangeTablesWithKnownStopLsn(
+            SqlServerPartition partition, SqlServerChangeTable[] tables) {
+        for (SqlServerChangeTable table : tables) {
+            if (table.getStopLsn().isAvailable()) {
+                synchronized (changeTablesWithKnownStopLsn) {
+                    LOGGER.info("The stop lsn of {} change table became known", table);
+                    changeTablesWithKnownStopLsn
+                            .computeIfAbsent(partition, x -> new HashSet<>())
+                            .add(table);
+                }
+            }
+        }
     }
 
     private void commitTransaction() throws SQLException {
@@ -472,6 +560,38 @@ public class SqlServerStreamingChangeEventSource
             dataConnection.commit();
             metadataConnection.commit();
         }
+    }
+
+    private void recoverStaleConnections(SQLException e, String databaseName) throws SQLException {
+        boolean dataValid;
+        boolean metadataValid;
+        try {
+            dataValid = dataConnection.isValid();
+            metadataValid = metadataConnection.isValid();
+        } catch (SQLException probeEx) {
+            e.addSuppressed(probeEx);
+            throw e;
+        }
+        if (dataValid && metadataValid) {
+            throw e;
+        }
+        LOGGER.warn(
+                "Stale connection detected at start of streaming iteration for database '{}' (data valid={}, metadata valid={}); refreshing",
+                databaseName,
+                dataValid,
+                metadataValid,
+                e);
+        if (!dataValid) {
+            dataConnection.reconnect();
+        }
+        if (!metadataValid) {
+            metadataConnection.reconnect();
+        }
+        LOGGER.info(
+                "Refreshed connections (data refreshed={}, metadata refreshed={}) for database '{}'",
+                !dataValid,
+                !metadataValid,
+                databaseName);
     }
 
     private void migrateTable(
@@ -490,12 +610,14 @@ public class SqlServerStreamingChangeEventSource
         }
         dispatcher.dispatchSchemaChangeEvent(
                 partition,
+                offsetContext,
                 newTable.getSourceTableId(),
                 new SqlServerSchemaChangeEventEmitter(
                         partition,
                         offsetContext,
                         newTable,
                         tableSchema,
+                        schema,
                         SchemaChangeEventType.ALTER));
         newTable.setSourceTable(tableSchema);
     }
@@ -536,7 +658,7 @@ public class SqlServerStreamingChangeEventSource
                                         return true;
                                     } else {
                                         LOGGER.info(
-                                                "CDC is enabled for table {} but the table is not whitelisted by connector",
+                                                "CDC is enabled for table {} but the table is not on connector's table include list",
                                                 changeTable);
                                         return false;
                                     }
@@ -545,7 +667,7 @@ public class SqlServerStreamingChangeEventSource
 
         if (includeListChangeTables.isEmpty()) {
             LOGGER.warn(
-                    "No whitelisted table has enabled CDC, whitelisted table list does not contain any table with CDC enabled or no table match the white/blacklist filter(s)");
+                    "No table on connector's include list has enabled CDC, tables on include list do not contain any table with CDC enabled or no table match the include/exclude filter(s)");
         }
 
         final List<SqlServerChangeTable> tables = new ArrayList<>();
@@ -580,12 +702,14 @@ public class SqlServerStreamingChangeEventSource
                 offsetContext.event(currentTable.getSourceTableId(), Instant.now());
                 dispatcher.dispatchSchemaChangeEvent(
                         partition,
+                        offsetContext,
                         currentTable.getSourceTableId(),
                         new SqlServerSchemaChangeEventEmitter(
                                 partition,
                                 offsetContext,
                                 currentTable,
                                 dataConnection.getTableSchemaFromTable(databaseName, currentTable),
+                                schema,
                                 SchemaChangeEventType.CREATE));
             }
 
@@ -625,7 +749,83 @@ public class SqlServerStreamingChangeEventSource
                 databaseName, fromLsn, maxTransactionsPerIteration);
     }
 
-    /** expose control to the user to stop the connector. */
+    @Override
+    public void commitOffset(Map<String, ?> sourcePartition, Map<String, ?> offset) {
+        Lsn commitLsn = Lsn.valueOf((String) offset.get("commit_lsn"));
+        synchronized (changeTablesWithKnownStopLsn) {
+            Optional<SqlServerPartition> optionalPartition =
+                    changeTablesWithKnownStopLsn.keySet().stream()
+                            .filter(p -> p.getSourcePartition().equals(sourcePartition))
+                            .findFirst();
+
+            if (optionalPartition.isEmpty()) {
+                return;
+            }
+
+            SqlServerPartition partition = optionalPartition.get();
+            Set<SqlServerChangeTable> partitionTables = changeTablesWithKnownStopLsn.get(partition);
+
+            List<SqlServerChangeTable> changeTablesToCompleteReadingFrom =
+                    partitionTables.stream()
+                            .filter(t -> t.getStopLsn().compareTo(commitLsn) < 0)
+                            .collect(Collectors.toList());
+
+            for (SqlServerChangeTable table : changeTablesToCompleteReadingFrom) {
+                Map<String, String> additionalData = new HashMap<>();
+                additionalData.put("connector_name", connectorConfig.getLogicalName());
+                additionalData.put("capture_instance", table.getCaptureInstance());
+                additionalData.put("start_lsn", table.getStartLsn().toString());
+                additionalData.put("stop_lsn", table.getStopLsn().toString());
+                additionalData.put("commit_lsn", commitLsn.toString());
+                additionalData.putAll(partition.getSourcePartition());
+
+                notificationService.notify(
+                        Notification.Builder.builder()
+                                .withId(UUID.randomUUID().toString())
+                                .withAggregateType("Capture Instance")
+                                .withType("COMPLETED")
+                                .withAdditionalData(additionalData)
+                                .withTimestamp(clock.currentTimeInMillis())
+                                .build());
+
+                partitionTables.remove(table);
+
+                LOGGER.info(
+                        "Complete reading from change table {} as the committed change lsn ({}) is greater than the table's stop lsn ({})",
+                        table,
+                        offset,
+                        table.getStopLsn().toString());
+            }
+        }
+    }
+
+    private void resetEndTransactionTimer() {
+        // sys.dm_cdc_log_scan_sessions returns no records if the queried database is in the
+        // secondary role of an Always On availability group
+        if (!connectorConfig.isReadOnlyDatabaseConnection()) {
+            endTransactionTimer = ElapsedTimeStrategy.constant(clock, endTransactionTimerDelay);
+        }
+    }
+
+    private void endTransaction(SqlServerPartition partition, Instant sourceTime) {
+        if (endTransactionTimer != null
+                && endTransactionTimer.hasElapsed()
+                && metadataConnection.didTransactionEnd()) {
+            try {
+                dispatcher.dispatchTransactionCommittedEvent(
+                        partition, getOffsetContext(), sourceTime);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            } finally {
+                endTransactionTimer = null;
+            }
+        }
+    }
+
+    /**
+     * FLINK CDC PATCH: extension point exposing control to the caller so that a bounded (backfill)
+     * stream read can be stopped once its ending LSN has been reached.
+     */
     protected void afterHandleLsn(SqlServerPartition partition, Lsn toLsn) {
         // do nothing
     }

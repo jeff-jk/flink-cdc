@@ -42,6 +42,7 @@ import com.github.shyiko.mysql.binlog.event.EventType;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.mysql.MySqlStreamingChangeEventSourceMetrics;
 import io.debezium.pipeline.DataChangeEvent;
+import io.debezium.pipeline.ErrorHandler;
 import io.debezium.relational.TableId;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -134,8 +135,11 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
                         statefulTaskContext.getErrorHandler(),
                         StatefulTaskContext.getClock(),
                         statefulTaskContext.getTaskContext(),
+                        statefulTaskContext.getDatabaseSchema(),
                         (MySqlStreamingChangeEventSourceMetrics)
                                 statefulTaskContext.getStreamingChangeEventSourceMetrics(),
+                        statefulTaskContext.getSnapshotterService(),
+                        statefulTaskContext.getBinaryLogClient(),
                         currentBinlogSplit,
                         createEventFilter());
 
@@ -227,13 +231,36 @@ public class BinlogSplitReader implements DebeziumReader<SourceRecords, MySqlSpl
         }
     }
 
+    /**
+     * Surfaces a failure of the binlog read task to the caller.
+     *
+     * <p>Two channels have to be checked. {@link #readException} only covers failures thrown out of
+     * {@link MySqlBinlogSplitReadTask#execute}, which is the task thread. A <em>fatal binlog
+     * failure</em> is raised on the binlog client thread instead: Debezium's {@code
+     * ReaderThreadLifecycleListener#onCommunicationFailure} hands it to the {@link ErrorHandler}
+     * and the streaming source keeps sitting in its {@code while (context.isRunning())} loop, so
+     * {@code execute()} never returns and never throws. The {@link ErrorHandler} passes the failure
+     * on to the {@link ChangeEventQueue}, but only a caller that polls the queue again afterwards
+     * can observe it — a reader that has already been stopped ({@code currentTaskRunning == false})
+     * returns {@code null} from {@link #pollSplitRecords()} without touching the queue and would
+     * hide the failure entirely. Asking the {@link ErrorHandler} directly makes the failure visible
+     * on the first {@link #pollSplitRecords()} after it happened, whatever state the reader is in.
+     */
     private void checkReadException() {
-        if (readException != null) {
+        Throwable error = readException;
+        if (error == null) {
+            ErrorHandler errorHandler = statefulTaskContext.getErrorHandler();
+            error = errorHandler == null ? null : errorHandler.getProducerThrowable();
+        }
+        if (error != null) {
+            // The read task is still parked in its streaming loop; stop it so that the thread and
+            // the binlog client do not outlive the failed split.
+            stopBinlogReadTask();
             throw new FlinkRuntimeException(
                     String.format(
                             "Read split %s error due to %s.",
-                            currentBinlogSplit, readException.getMessage()),
-                    readException);
+                            currentBinlogSplit, error.getMessage()),
+                    error);
         }
     }
 

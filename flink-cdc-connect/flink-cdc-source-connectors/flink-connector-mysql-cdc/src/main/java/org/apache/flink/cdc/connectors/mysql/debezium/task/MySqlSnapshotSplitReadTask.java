@@ -28,15 +28,18 @@ import org.apache.flink.cdc.connectors.mysql.source.utils.StatementUtils;
 import org.apache.flink.cdc.connectors.mysql.source.utils.hooks.SnapshotPhaseHooks;
 
 import io.debezium.DebeziumException;
-import io.debezium.connector.mysql.MySqlConnection;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.connector.mysql.MySqlDatabaseSchema;
 import io.debezium.connector.mysql.MySqlOffsetContext;
 import io.debezium.connector.mysql.MySqlPartition;
-import io.debezium.connector.mysql.MySqlValueConverters;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
+import io.debezium.connector.mysql.jdbc.MySqlValueConverters;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.metrics.SnapshotChangeEventSourceMetrics;
+import io.debezium.pipeline.notification.NotificationService;
+import io.debezium.pipeline.signal.actions.snapshotting.SnapshotConfiguration;
 import io.debezium.pipeline.source.AbstractSnapshotChangeEventSource;
+import io.debezium.pipeline.source.SnapshottingTask;
 import io.debezium.pipeline.spi.ChangeRecordEmitter;
 import io.debezium.pipeline.spi.SnapshotResult;
 import io.debezium.relational.Column;
@@ -44,7 +47,8 @@ import io.debezium.relational.RelationalSnapshotChangeEventSource;
 import io.debezium.relational.SnapshotChangeRecordEmitter;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
-import io.debezium.schema.TopicSelector;
+import io.debezium.schema.SchemaFactory;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Clock;
 import io.debezium.util.ColumnUtils;
 import io.debezium.util.Strings;
@@ -61,6 +65,7 @@ import java.sql.SQLException;
 import java.sql.Types;
 import java.time.Duration;
 import java.util.Calendar;
+import java.util.Collections;
 
 /** Task to read snapshot split of table. */
 public class MySqlSnapshotSplitReadTask
@@ -72,12 +77,13 @@ public class MySqlSnapshotSplitReadTask
     private static final Duration LOG_INTERVAL = Duration.ofMillis(10_000);
 
     private final MySqlSourceConfig sourceConfig;
+    private final MySqlConnectorConfig mySqlConnectorConfig;
     private final MySqlDatabaseSchema databaseSchema;
     private final MySqlConnection jdbcConnection;
     private final EventDispatcherImpl<TableId> dispatcher;
     private final Clock clock;
     private final MySqlSnapshotSplit snapshotSplit;
-    private final TopicSelector<TableId> topicSelector;
+    private final TopicNamingStrategy<TableId> topicNamingStrategy;
     private final EventDispatcher.SnapshotReceiver<MySqlPartition> snapshotReceiver;
     private final SnapshotChangeEventSourceMetrics<MySqlPartition> snapshotChangeEventSourceMetrics;
 
@@ -91,36 +97,55 @@ public class MySqlSnapshotSplitReadTask
             MySqlDatabaseSchema databaseSchema,
             MySqlConnection jdbcConnection,
             EventDispatcherImpl<TableId> dispatcher,
-            TopicSelector<TableId> topicSelector,
+            TopicNamingStrategy<TableId> topicNamingStrategy,
             EventDispatcher.SnapshotReceiver<MySqlPartition> snapshotReceiver,
             Clock clock,
             MySqlSnapshotSplit snapshotSplit,
             SnapshotPhaseHooks hooks,
             boolean isBackfillSkipped) {
-        super(connectorConfig, snapshotChangeEventSourceMetrics);
+        super(
+                connectorConfig,
+                snapshotChangeEventSourceMetrics,
+                // Debezium 3.x requires a NotificationService; Flink CDC does not use Debezium
+                // notifications, so wire an empty channel list.
+                new NotificationService<>(
+                        Collections.emptyList(),
+                        connectorConfig,
+                        SchemaFactory.get(),
+                        dispatcher::enqueueNotification));
         this.sourceConfig = sourceConfig;
+        this.mySqlConnectorConfig = connectorConfig;
         this.databaseSchema = databaseSchema;
         this.jdbcConnection = jdbcConnection;
         this.dispatcher = dispatcher;
         this.clock = clock;
         this.snapshotSplit = snapshotSplit;
-        this.topicSelector = topicSelector;
+        this.topicNamingStrategy = topicNamingStrategy;
         this.snapshotReceiver = snapshotReceiver;
         this.snapshotChangeEventSourceMetrics = snapshotChangeEventSourceMetrics;
         this.hooks = hooks;
         this.isBackfillSkipped = isBackfillSkipped;
     }
 
-    @Override
     public SnapshotResult<MySqlOffsetContext> execute(
             ChangeEventSourceContext context,
             MySqlPartition partition,
             MySqlOffsetContext previousOffset)
             throws InterruptedException {
-        SnapshottingTask snapshottingTask = getSnapshottingTask(partition, previousOffset);
+        return execute(
+                context, partition, previousOffset, getSnapshottingTask(partition, previousOffset));
+    }
+
+    @Override
+    public SnapshotResult<MySqlOffsetContext> execute(
+            ChangeEventSourceContext context,
+            MySqlPartition partition,
+            MySqlOffsetContext previousOffset,
+            SnapshottingTask snapshottingTask)
+            throws InterruptedException {
         final SnapshotContext<MySqlPartition, MySqlOffsetContext> ctx;
         try {
-            ctx = prepare(partition);
+            ctx = prepare(partition, false);
         } catch (Exception e) {
             LOG.error("Failed to initialize snapshot context.", e);
             throw new RuntimeException(e);
@@ -147,7 +172,7 @@ public class MySqlSnapshotSplitReadTask
         final SignalEventDispatcher signalEventDispatcher =
                 new SignalEventDispatcher(
                         previousOffset.getOffset(),
-                        topicSelector.topicNameFor(snapshotSplit.getTableId()),
+                        topicNamingStrategy.dataChangeTopic(snapshotSplit.getTableId()),
                         dispatcher.getQueue());
 
         if (hooks.getPreLowWatermarkAction() != null) {
@@ -205,13 +230,25 @@ public class MySqlSnapshotSplitReadTask
     }
 
     @Override
-    protected SnapshottingTask getSnapshottingTask(
+    public SnapshottingTask getSnapshottingTask(
             MySqlPartition partition, MySqlOffsetContext previousOffset) {
-        return new SnapshottingTask(false, true);
+        return new SnapshottingTask(
+                false, true, Collections.emptyList(), Collections.emptyMap(), false);
     }
 
     @Override
-    protected MySqlSnapshotContext prepare(MySqlPartition partition) throws Exception {
+    public SnapshottingTask getBlockingSnapshottingTask(
+            MySqlPartition partition,
+            MySqlOffsetContext previousOffset,
+            SnapshotConfiguration snapshotConfiguration) {
+        // Flink CDC never triggers Debezium blocking snapshots (chunked snapshots are driven by
+        // the Flink source framework), so reuse the standard snapshotting task.
+        return getSnapshottingTask(partition, previousOffset);
+    }
+
+    @Override
+    protected MySqlSnapshotContext prepare(MySqlPartition partition, boolean onDemand)
+            throws Exception {
         return new MySqlSnapshotContext(partition);
     }
 
@@ -220,7 +257,7 @@ public class MySqlSnapshotSplitReadTask
                     MySqlPartition, MySqlOffsetContext> {
 
         public MySqlSnapshotContext(MySqlPartition partition) throws SQLException {
-            super(partition, "");
+            super(partition, "", false);
         }
     }
 
@@ -309,7 +346,11 @@ public class MySqlSnapshotSplitReadTask
             MySqlSnapshotContext snapshotContext, TableId tableId, Object[] row) {
         snapshotContext.offset.event(tableId, clock.currentTime());
         return new SnapshotChangeRecordEmitter<>(
-                snapshotContext.partition, snapshotContext.offset, row, clock);
+                snapshotContext.partition,
+                snapshotContext.offset,
+                row,
+                clock,
+                mySqlConnectorConfig);
     }
 
     private Threads.Timer getTableScanLogTimer() {

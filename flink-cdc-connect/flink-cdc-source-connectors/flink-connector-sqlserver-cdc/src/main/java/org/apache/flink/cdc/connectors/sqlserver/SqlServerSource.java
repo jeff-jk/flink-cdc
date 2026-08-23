@@ -124,13 +124,17 @@ public class SqlServerSource {
             // all other connectors, since it is used as a prefix for all Kafka topic names
             // emanating from this connector. Only alphanumeric characters and underscores should be
             // used.
-            props.setProperty("database.server.name", DATABASE_SERVER_NAME);
+            // Debezium 3.x: "database.server.name" was replaced by "topic.prefix".
+            props.setProperty("topic.prefix", DATABASE_SERVER_NAME);
             props.setProperty("database.hostname", checkNotNull(hostname));
             props.setProperty("database.user", checkNotNull(username));
             props.setProperty("database.password", checkNotNull(password));
             props.setProperty("database.port", String.valueOf(port));
-            props.setProperty("database.history.skip.unparseable.ddl", String.valueOf(true));
+            props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
             props.setProperty("database.dbname", checkNotNull(database));
+            // Debezium 3.x: SqlServerConnectorConfig no longer reads "database.dbname"; the list
+            // of captured databases is configured through "database.names".
+            props.setProperty("database.names", checkNotNull(database));
 
             if (tableList != null) {
                 props.setProperty("table.include.list", String.join(",", tableList));
@@ -141,7 +145,8 @@ public class SqlServerSource {
                     props.setProperty("snapshot.mode", "initial");
                     break;
                 case LATEST_OFFSET:
-                    props.setProperty("snapshot.mode", "schema_only");
+                    // Debezium 3.x renamed snapshot mode "schema_only" to "no_data".
+                    props.setProperty("snapshot.mode", "no_data");
                     break;
                 default:
                     throw new UnsupportedOperationException();

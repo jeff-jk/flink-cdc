@@ -17,14 +17,14 @@
 
 package org.apache.flink.cdc.connectors.postgres.source.schema;
 
-import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.PostgresSchema;
+import io.debezium.connector.postgresql.PostgresTaskContext;
 import io.debezium.connector.postgresql.PostgresValueConverter;
-import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.connection.PostgresDefaultValueConverter;
+import io.debezium.relational.CustomConverterRegistry;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
-import io.debezium.schema.TopicSelector;
+import io.debezium.spi.topic.TopicNamingStrategy;
 
 /**
  * Extends PostgresSchema to dispatch Relation messages as schema change events via the event queue
@@ -35,12 +35,17 @@ public class RelationAwarePostgresSchema extends PostgresSchema {
     private SchemaDispatcher dispatcher;
 
     public RelationAwarePostgresSchema(
-            PostgresConnectorConfig config,
-            TypeRegistry typeRegistry,
+            PostgresTaskContext taskContext,
             PostgresDefaultValueConverter defaultValueConverter,
-            TopicSelector<TableId> topicSelector,
-            PostgresValueConverter valueConverter) {
-        super(config, typeRegistry, defaultValueConverter, topicSelector, valueConverter);
+            TopicNamingStrategy<TableId> topicNamingStrategy,
+            PostgresValueConverter valueConverter,
+            CustomConverterRegistry customConverterRegistry) {
+        super(
+                taskContext,
+                defaultValueConverter,
+                topicNamingStrategy,
+                valueConverter,
+                customConverterRegistry);
     }
 
     public void setDispatcher(SchemaDispatcher dispatcher) {

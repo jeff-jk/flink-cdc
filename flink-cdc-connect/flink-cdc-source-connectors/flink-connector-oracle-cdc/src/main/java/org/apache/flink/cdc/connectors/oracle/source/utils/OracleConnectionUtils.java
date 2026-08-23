@@ -59,8 +59,15 @@ public class OracleConnectionUtils {
             JdbcConfiguration dbzConfiguration) {
         Configuration configuration = dbzConfiguration.subset(DATABASE_CONFIG_PREFIX, true);
         return new OracleSourceConnection(
-                configuration.isEmpty() ? dbzConfiguration : JdbcConfiguration.adapt(configuration),
-                OracleConnectionUtils.class::getClassLoader);
+                configuration.isEmpty()
+                        ? dbzConfiguration
+                        : JdbcConfiguration.adapt(configuration));
+    }
+
+    /** Resolves the effective {@link JdbcConfiguration} used to open Oracle connections. */
+    public static JdbcConfiguration toJdbcConfiguration(JdbcConfiguration dbzConfiguration) {
+        Configuration configuration = dbzConfiguration.subset(DATABASE_CONFIG_PREFIX, true);
+        return configuration.isEmpty() ? dbzConfiguration : JdbcConfiguration.adapt(configuration);
     }
 
     /** Fetch current redoLog offsets in Oracle Server. */

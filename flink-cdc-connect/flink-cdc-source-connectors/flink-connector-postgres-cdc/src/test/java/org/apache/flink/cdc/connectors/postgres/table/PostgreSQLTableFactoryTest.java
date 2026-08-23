@@ -166,7 +166,7 @@ class PostgreSQLTableFactoryTest {
         Map<String, String> options = getAllOptions();
         options.put("port", "5444");
         options.put("decoding.plugin.name", "wal2json");
-        options.put("debezium.snapshot.mode", "never");
+        options.put("debezium.snapshot.mode", "no_data");
         options.put("changelog-mode", "upsert");
         options.put("scan.incremental.snapshot.backfill.skip", "true");
         options.put("scan.newly-added-table.enabled", "true");
@@ -174,7 +174,7 @@ class PostgreSQLTableFactoryTest {
 
         DynamicTableSource actualSource = createTableSource(options);
         Properties dbzProperties = new Properties();
-        dbzProperties.put("snapshot.mode", "never");
+        dbzProperties.put("snapshot.mode", "no_data");
         PostgreSQLTableSource expectedSource =
                 new PostgreSQLTableSource(
                         SCHEMA,

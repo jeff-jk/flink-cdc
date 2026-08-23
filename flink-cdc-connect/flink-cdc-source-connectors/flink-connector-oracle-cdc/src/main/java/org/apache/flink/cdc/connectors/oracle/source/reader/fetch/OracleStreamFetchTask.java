@@ -24,20 +24,20 @@ import org.apache.flink.cdc.connectors.base.source.meta.split.StreamSplit;
 import org.apache.flink.cdc.connectors.base.source.reader.external.FetchTask;
 
 import io.debezium.config.Configuration;
-import io.debezium.connector.oracle.OracleConnection;
 import io.debezium.connector.oracle.OracleConnectorConfig;
 import io.debezium.connector.oracle.OracleDatabaseSchema;
 import io.debezium.connector.oracle.OracleOffsetContext;
 import io.debezium.connector.oracle.OraclePartition;
-import io.debezium.connector.oracle.OracleStreamingChangeEventSourceMetrics;
-import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSource;
-import io.debezium.connector.oracle.logminer.processor.LogMinerEventProcessor;
+import io.debezium.connector.oracle.jdbc.OracleConnectionFactory;
+import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSourceMetrics;
+import io.debezium.connector.oracle.logminer.buffered.BufferedLogMinerStreamingChangeEventSource;
+import io.debezium.connector.oracle.logminer.events.LogMinerEventRow;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.relational.TableId;
 import io.debezium.util.Clock;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+
+import java.sql.SQLException;
 
 /** The task to work for fetching data of Oracle table stream split. */
 @Internal
@@ -57,7 +57,7 @@ public class OracleStreamFetchTask implements FetchTask<SourceSplitBase> {
         RedoLogSplitReadTask redoLogSplitReadTask =
                 new RedoLogSplitReadTask(
                         sourceFetchContext.getDbzConnectorConfig(),
-                        sourceFetchContext.getConnection(),
+                        sourceFetchContext.getConnectionFactory(),
                         sourceFetchContext.getEventDispatcher(),
                         sourceFetchContext.getWaterMarkDispatcher(),
                         sourceFetchContext.getErrorHandler(),
@@ -91,34 +91,36 @@ public class OracleStreamFetchTask implements FetchTask<SourceSplitBase> {
     /**
      * A wrapped task to read all redo log for table and also supports read bounded (from
      * lowWatermark to highWatermark) redo log.
+     *
+     * <p>Debezium 3.x note: this used to extend {@code LogMinerStreamingChangeEventSource} and
+     * override the (flink-shadowed) {@code createProcessor} hook so that {@code
+     * EventProcessorFactory} could substitute bounded-aware subclasses of the {@code
+     * *LogMinerEventProcessor} family. Debezium 3.x deleted the whole {@code logminer.processor}
+     * package: the event-buffering strategies are now cache providers behind {@code
+     * BufferedLogMinerStreamingChangeEventSource}, and per-row dispatch happens in {@code
+     * AbstractLogMinerStreamingChangeEventSource#processEvent(LogMinerEventRow)}. That method is
+     * {@code protected}, so the bounded-read check can simply be layered on here by subclassing the
+     * buffered source directly — no shadowing required.
      */
-    public static class RedoLogSplitReadTask extends LogMinerStreamingChangeEventSource {
+    public static class RedoLogSplitReadTask extends BufferedLogMinerStreamingChangeEventSource {
 
-        private static final Logger LOG = LoggerFactory.getLogger(RedoLogSplitReadTask.class);
         private final StreamSplit redoLogSplit;
-        EventDispatcher<OraclePartition, TableId> eventDispatcher;
         private final WatermarkDispatcher watermarkDispatcher;
         private final ErrorHandler errorHandler;
-        private final OracleConnectorConfig connectorConfig;
-        private final OracleConnection connection;
-
-        private final OracleDatabaseSchema schema;
-
-        private final OracleStreamingChangeEventSourceMetrics metrics;
 
         public RedoLogSplitReadTask(
                 OracleConnectorConfig connectorConfig,
-                OracleConnection connection,
+                OracleConnectionFactory connectionFactory,
                 EventDispatcher<OraclePartition, TableId> eventDispatcher,
                 WatermarkDispatcher watermarkDispatcher,
                 ErrorHandler errorHandler,
                 OracleDatabaseSchema schema,
                 Configuration jdbcConfig,
-                OracleStreamingChangeEventSourceMetrics metrics,
+                LogMinerStreamingChangeEventSourceMetrics metrics,
                 StreamSplit redoLogSplit) {
             super(
                     connectorConfig,
-                    connection,
+                    connectionFactory,
                     eventDispatcher,
                     errorHandler,
                     Clock.SYSTEM,
@@ -126,44 +128,36 @@ public class OracleStreamFetchTask implements FetchTask<SourceSplitBase> {
                     jdbcConfig,
                     metrics);
             this.redoLogSplit = redoLogSplit;
-            this.eventDispatcher = eventDispatcher;
             this.watermarkDispatcher = watermarkDispatcher;
             this.errorHandler = errorHandler;
-            this.connectorConfig = connectorConfig;
-            this.connection = connection;
-            this.metrics = metrics;
-            this.schema = schema;
         }
 
         @Override
         public void execute(
                 ChangeEventSourceContext context,
                 OraclePartition partition,
-                OracleOffsetContext offsetContext) {
+                OracleOffsetContext offsetContext)
+                throws InterruptedException {
             super.execute(context, partition, offsetContext);
         }
 
         /**
-         * Delegate {@link EventProcessorFactory} to produce a LogMinerEventProcessor with enhanced
-         * processRow method to distinguish whether is bounded.
+         * Stops the redo-log read once the split's high watermark is reached, so a snapshot split's
+         * backfill terminates instead of streaming forever.
          */
         @Override
-        protected LogMinerEventProcessor createProcessor(
-                ChangeEventSourceContext context,
-                OraclePartition partition,
-                OracleOffsetContext offsetContext) {
-            return EventProcessorFactory.createProcessor(
-                    context,
-                    connectorConfig,
-                    connection,
-                    eventDispatcher,
-                    watermarkDispatcher,
-                    partition,
-                    offsetContext,
-                    schema,
-                    metrics,
+        protected void processEvent(LogMinerEventRow event)
+                throws SQLException, InterruptedException {
+            if (BoundedRedoLogReader.reachEndingOffset(
+                    getPartition(),
+                    event,
+                    redoLogSplit,
                     errorHandler,
-                    redoLogSplit);
+                    watermarkDispatcher,
+                    getContext())) {
+                return;
+            }
+            super.processEvent(event);
         }
     }
 }

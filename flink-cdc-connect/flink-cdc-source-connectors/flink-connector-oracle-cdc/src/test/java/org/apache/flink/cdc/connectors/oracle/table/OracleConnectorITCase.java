@@ -113,7 +113,7 @@ class OracleConnectorITCase {
                                 + " 'password' = '%s',"
                                 + " 'scan.incremental.snapshot.enabled' = '%s',"
                                 + " 'debezium.log.mining.strategy' = 'online_catalog',"
-                                + " 'debezium.database.history.store.only.captured.tables.ddl' = 'true',"
+                                + " 'debezium.schema.history.internal.store.only.captured.tables.ddl' = 'true',"
                                 + " 'scan.incremental.snapshot.chunk.size' = '2',"
                                 + " 'database-name' = 'ORCLCDB',"
                                 + " 'schema-name' = '%s',"
@@ -369,7 +369,7 @@ class OracleConnectorITCase {
                                 + " 'scan.incremental.snapshot.enabled' = '%s',"
                                 + " 'scan.incremental.snapshot.chunk.key-column' = 'ID',"
                                 + " 'debezium.log.mining.strategy' = 'online_catalog',"
-                                + " 'debezium.database.history.store.only.captured.tables.ddl' = 'true',"
+                                + " 'debezium.schema.history.internal.store.only.captured.tables.ddl' = 'true',"
                                 + " 'scan.incremental.snapshot.chunk.size' = '2',"
                                 + " 'database-name' = 'ORCLCDB',"
                                 + " 'schema-name' = '%s',"
@@ -462,7 +462,9 @@ class OracleConnectorITCase {
                                 + " 'password' = '%s',"
                                 + " 'scan.incremental.snapshot.enabled' = '%s',"
                                 + " 'debezium.log.mining.strategy' = 'online_catalog',"
-                                // + " 'debezium.database.history.store.only.captured.tables.ddl' =
+                                // + "
+                                // 'debezium.schema.history.internal.store.only.captured.tables.ddl'
+                                // =
                                 // 'true',"
                                 + " 'scan.incremental.snapshot.chunk.size' = '2',"
                                 + " 'database-name' = 'ORCLCDB',"
@@ -561,7 +563,7 @@ class OracleConnectorITCase {
                                 + " 'password' = '%s',"
                                 + " 'scan.incremental.snapshot.enabled' = '%s',"
                                 + " 'debezium.log.mining.strategy' = 'online_catalog',"
-                                + " 'debezium.database.history.store.only.captured.tables.ddl' = 'true',"
+                                + " 'debezium.schema.history.internal.store.only.captured.tables.ddl' = 'true',"
                                 + " 'database-name' = 'ORCLCDB',"
                                 + " 'schema-name' = '%s',"
                                 + " 'table-name' = '%s' ,"
@@ -665,7 +667,7 @@ class OracleConnectorITCase {
                                 + " 'password' = '%s',"
                                 + " 'scan.incremental.snapshot.enabled' = '%s',"
                                 + " 'debezium.log.mining.strategy' = 'online_catalog',"
-                                + " 'debezium.database.history.store.only.captured.tables.ddl' = 'true',"
+                                + " 'debezium.schema.history.internal.store.only.captured.tables.ddl' = 'true',"
                                 + " 'database-name' = 'ORCLCDB',"
                                 + " 'schema-name' = '%s',"
                                 + " 'table-name' = '%s'"
@@ -780,7 +782,7 @@ class OracleConnectorITCase {
                                 + " 'password' = '%s',"
                                 + " 'scan.incremental.snapshot.enabled' = '%s',"
                                 + " 'debezium.log.mining.strategy' = 'online_catalog',"
-                                + " 'debezium.database.history.store.only.captured.tables.ddl' = 'true',"
+                                + " 'debezium.schema.history.internal.store.only.captured.tables.ddl' = 'true',"
                                 + " 'scan.incremental.snapshot.chunk.size' = '2',"
                                 + " 'database-name' = 'ORCLCDB',"
                                 + " 'schema-name' = '%s',"
@@ -865,7 +867,7 @@ class OracleConnectorITCase {
                                 + " 'table-name' = 'category',"
                                 + " 'scan.incremental.snapshot.enabled' = 'false',"
                                 + " 'debezium.log.mining.strategy' = 'online_catalog',"
-                                + " 'debezium.database.history.store.only.captured.tables.ddl' = 'true'"
+                                + " 'debezium.schema.history.internal.store.only.captured.tables.ddl' = 'true'"
                                 + ")",
                         ORACLE_CONTAINER.getHost(),
                         ORACLE_CONTAINER.getOraclePort(),

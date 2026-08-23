@@ -37,6 +37,7 @@ import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.ChangeEventSource.ChangeEventSourceContext;
 import io.debezium.relational.TableId;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -61,6 +62,7 @@ public class Db2StreamFetchTask implements FetchTask<SourceSplitBase> {
         StreamSplitReadTask streamSplitReadTask =
                 new StreamSplitReadTask(
                         sourceFetchContext.getDbzConnectorConfig(),
+                        sourceFetchContext.getSnapshotterService(),
                         sourceFetchContext.getConnection(),
                         sourceFetchContext.getMetaDataConnection(),
                         sourceFetchContext.getEventDispatcher(),
@@ -105,6 +107,7 @@ public class Db2StreamFetchTask implements FetchTask<SourceSplitBase> {
 
         public StreamSplitReadTask(
                 Db2ConnectorConfig connectorConfig,
+                SnapshotterService snapshotterService,
                 Db2Connection connection,
                 Db2Connection metadataConnection,
                 EventDispatcher<Db2Partition, TableId> eventDispatcher,
@@ -119,7 +122,8 @@ public class Db2StreamFetchTask implements FetchTask<SourceSplitBase> {
                     eventDispatcher,
                     errorHandler,
                     Clock.system(),
-                    schema);
+                    schema,
+                    snapshotterService);
             this.lsnSplit = lsnSplit;
             this.watermarkDispatcher = watermarkDispatcher;
             this.errorHandler = errorHandler;
@@ -163,6 +167,16 @@ public class Db2StreamFetchTask implements FetchTask<SourceSplitBase> {
                 Db2OffsetContext offsetContext)
                 throws InterruptedException {
             this.context = context;
+            // REQUIRED, do not remove. Db2StreamingChangeEventSource#init is the *only* writer of
+            // its private effectiveOffsetContext field -- executeIteration only reads it -- and in
+            // vanilla Debezium the ChangeEventSourceCoordinator is what calls init(). Flink CDC
+            // drives the streaming source directly, so without this call the field stays null and
+            // streaming NPEs on the first iteration.
+            //
+            // This is genuinely connector-specific: the equivalent call was removed from the Oracle
+            // fetch tasks because AbstractLogMinerStreamingChangeEventSource#execute assigns
+            // effectiveOffset from its own argument unconditionally, making init() there inert.
+            init(offsetContext);
             super.execute(context, partition, offsetContext);
         }
     }
@@ -172,6 +186,33 @@ public class Db2StreamFetchTask implements FetchTask<SourceSplitBase> {
         @Override
         public boolean isRunning() {
             return taskRunning;
+        }
+
+        // Debezium 3.x additions: the pause/resume protocol used by blocking snapshots. Flink CDC
+        // performs chunk-based snapshots itself, so pausing is never requested.
+        @Override
+        public boolean isPaused() {
+            return false;
+        }
+
+        @Override
+        public void resumeStreaming() {
+            // no-op
+        }
+
+        @Override
+        public void waitSnapshotCompletion() {
+            // no-op
+        }
+
+        @Override
+        public void streamingPaused() {
+            // no-op
+        }
+
+        @Override
+        public void waitStreamingPaused() {
+            // no-op
         }
     }
 }
