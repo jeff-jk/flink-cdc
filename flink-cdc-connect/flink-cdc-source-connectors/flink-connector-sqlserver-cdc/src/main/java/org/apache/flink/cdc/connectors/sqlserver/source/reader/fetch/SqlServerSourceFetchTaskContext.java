@@ -31,6 +31,7 @@ import org.apache.flink.cdc.connectors.sqlserver.source.offset.LsnOffset;
 import org.apache.flink.cdc.connectors.sqlserver.source.utils.SqlServerUtils;
 import org.apache.flink.table.types.logical.RowType;
 
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.base.ChangeEventQueue.Builder;
 import io.debezium.connector.sqlserver.SourceInfo;
@@ -42,7 +43,6 @@ import io.debezium.connector.sqlserver.SqlServerOffsetContext;
 import io.debezium.connector.sqlserver.SqlServerOffsetContext.Loader;
 import io.debezium.connector.sqlserver.SqlServerPartition;
 import io.debezium.connector.sqlserver.SqlServerTaskContext;
-import io.debezium.connector.sqlserver.SqlServerTopicSelector;
 import io.debezium.data.Envelope.FieldName;
 import io.debezium.pipeline.DataChangeEvent;
 import io.debezium.pipeline.ErrorHandler;
@@ -56,10 +56,11 @@ import io.debezium.relational.Column;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables.TableFilter;
-import io.debezium.schema.DataCollectionId;
-import io.debezium.schema.TopicSelector;
+import io.debezium.schema.SchemaNameAdjuster;
+import io.debezium.snapshot.SnapshotterService;
+import io.debezium.spi.schema.DataCollectionId;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import io.debezium.util.Collect;
-import io.debezium.util.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
 import org.slf4j.Logger;
@@ -93,7 +94,8 @@ public class SqlServerSourceFetchTaskContext extends JdbcSourceFetchTaskContext 
     private SqlServerErrorHandler errorHandler;
     private ChangeEventQueue<DataChangeEvent> queue;
     private SqlServerTaskContext taskContext;
-    private TopicSelector<TableId> topicSelector;
+    private TopicNamingStrategy<TableId> topicNamingStrategy;
+    private SnapshotterService snapshotterService;
     private EventDispatcher.SnapshotReceiver<SqlServerPartition> snapshotReceiver;
     private SnapshotChangeEventSourceMetrics<SqlServerPartition> snapshotChangeEventSourceMetrics;
     private StreamingChangeEventSourceMetrics<SqlServerPartition> streamingChangeEventSourceMetrics;
@@ -113,24 +115,35 @@ public class SqlServerSourceFetchTaskContext extends JdbcSourceFetchTaskContext 
     public void configure(SourceSplitBase sourceSplitBase) {
         // initial stateful objects
         final SqlServerConnectorConfig connectorConfig = getDbzConnectorConfig();
-        this.topicSelector = SqlServerTopicSelector.defaultSelector(connectorConfig);
+        // Debezium 2.x: snapshotters and custom converters are resolved through the service
+        // registry (CommonConnectorConfig#getServiceRegistry / #getBeanRegistry, neither of which
+        // exists at 1.9.8) instead of being instantiated directly. Flink CDC bypasses
+        // BaseSourceTask, so the beans/providers have to be registered explicitly.
+        SqlServerObjectUtils.registerServiceProviders(connectorConfig);
+        this.snapshotterService =
+                connectorConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
+        this.topicNamingStrategy =
+                connectorConfig.getTopicNamingStrategy(CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
         EmbeddedFlinkDatabaseHistory.registerHistory(
                 sourceConfig
                         .getDbzConfiguration()
                         .getString(EmbeddedFlinkDatabaseHistory.DATABASE_HISTORY_INSTANCE_NAME),
                 sourceSplitBase.getTableSchemas().values());
 
+        // Debezium 2.7: SqlServerTaskContext takes the connector config and the schema, so the
+        // schema is built first and the task context second.
         this.databaseSchema =
                 SqlServerUtils.createSqlServerDatabaseSchema(connectorConfig, connection);
+        this.taskContext = new SqlServerTaskContext(connectorConfig, databaseSchema);
         this.offsetContext = loadStartingOffsetState(new Loader(connectorConfig), sourceSplitBase);
 
         String serverName = connectorConfig.getLogicalName();
         String dbName = connectorConfig.getJdbcConfig().getDatabase();
-        this.partition = new SqlServerPartition(serverName, dbName, false);
+        // SqlServerPartition takes (serverName, databaseName) at 2.7; the third
+        // multiPartitionMode flag arrives with 3.x.
+        this.partition = new SqlServerPartition(serverName, dbName);
 
         validateAndLoadDatabaseHistory(offsetContext, databaseSchema);
-
-        this.taskContext = new SqlServerTaskContext(connectorConfig, databaseSchema);
 
         final int queueSize = getSourceConfig().getDbzConnectorConfig().getMaxQueueSize();
         this.queue =
@@ -149,7 +162,7 @@ public class SqlServerSourceFetchTaskContext extends JdbcSourceFetchTaskContext 
         this.dispatcher =
                 new JdbcSourceEventDispatcher<>(
                         connectorConfig,
-                        topicSelector,
+                        topicNamingStrategy,
                         databaseSchema,
                         queue,
                         connectorConfig.getTableFilters().dataCollectionFilter(),
@@ -168,7 +181,7 @@ public class SqlServerSourceFetchTaskContext extends JdbcSourceFetchTaskContext 
         this.streamingChangeEventSourceMetrics =
                 changeEventSourceMetricsFactory.getStreamingMetrics(
                         taskContext, queue, metadataProvider);
-        this.errorHandler = new SqlServerErrorHandler(connectorConfig, queue);
+        this.errorHandler = new SqlServerErrorHandler(connectorConfig, queue, null);
     }
 
     /** Loads the connector's persistent offset (if present) via the given loader. */
@@ -185,6 +198,7 @@ public class SqlServerSourceFetchTaskContext extends JdbcSourceFetchTaskContext 
     private void validateAndLoadDatabaseHistory(
             SqlServerOffsetContext offset, SqlServerDatabaseSchema schema) {
         schema.initializeStorage();
+        // HistorizedDatabaseSchema#recover does not declare InterruptedException at Debezium 2.7.
         schema.recover(partition, offset);
     }
 
@@ -259,6 +273,19 @@ public class SqlServerSourceFetchTaskContext extends JdbcSourceFetchTaskContext 
 
     public SqlServerConnection getMetaDataConnection() {
         return metaDataConnection;
+    }
+
+    /**
+     * The Debezium task context this fetch context built. Package-private: {@code
+     * SqlServerScanFetchTask} needs it to register the {@code CDC_SOURCE_TASK_CONTEXT} bean on the
+     * separate connector config it builds for the backfill stream task.
+     */
+    SqlServerTaskContext getTaskContext() {
+        return taskContext;
+    }
+
+    public SnapshotterService getSnapshotterService() {
+        return snapshotterService;
     }
 
     public SnapshotChangeEventSourceMetrics<SqlServerPartition>

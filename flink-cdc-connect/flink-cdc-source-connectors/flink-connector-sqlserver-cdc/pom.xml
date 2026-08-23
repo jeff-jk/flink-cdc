@@ -66,6 +66,9 @@ limitations under the License.
             <scope>test</scope>
         </dependency>
 
+        <!-- Debezium 2.7 still publishes a debezium-core test-jar, so this dependency
+             resolves as-is; it is the 3.x debezium-connector-common test-jar that would
+             have replaced it. -->
         <dependency>
             <groupId>io.debezium</groupId>
             <artifactId>debezium-core</artifactId>

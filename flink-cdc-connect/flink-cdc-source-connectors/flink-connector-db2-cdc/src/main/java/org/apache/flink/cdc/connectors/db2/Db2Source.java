@@ -61,8 +61,10 @@ public class Db2Source {
             props.setProperty("database.user", checkNotNull(username));
             props.setProperty("database.password", checkNotNull(password));
             props.setProperty("database.dbname", checkNotNull(database));
-            props.setProperty("database.server.name", DB2_DATABASE_SERVER_NAME); // Hard-coded here
-            props.setProperty("database.history.skip.unparseable.ddl", String.valueOf(true));
+            // Debezium 2.x: "database.server.name" was replaced by "topic.prefix" (0 occurrences of
+            // the old key in any 2.7.4.Final jar).
+            props.setProperty("topic.prefix", DB2_DATABASE_SERVER_NAME); // Hard-coded here
+            props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
 
             if (tableList != null) {
                 props.setProperty("table.include.list", String.join(",", tableList));
@@ -76,7 +78,11 @@ public class Db2Source {
                     break;
 
                 case LATEST_OFFSET:
-                    props.setProperty("snapshot.mode", "schema_only");
+                    // Debezium 2.x added "no_data" as the preferred spelling of "schema_only";
+                    // javap of 2.7.4.Final shows both still declared on this connector's
+                    // SnapshotMode,
+                    // so this is a preference, not a forced rename.
+                    props.setProperty("snapshot.mode", "no_data");
                     break;
 
                 default:

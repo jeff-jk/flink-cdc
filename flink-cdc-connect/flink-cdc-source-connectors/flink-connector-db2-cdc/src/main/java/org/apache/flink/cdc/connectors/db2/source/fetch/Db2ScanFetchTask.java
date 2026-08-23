@@ -31,7 +31,10 @@ import io.debezium.connector.db2.Db2OffsetContext;
 import io.debezium.connector.db2.Db2Partition;
 import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.EventDispatcher;
+import io.debezium.pipeline.notification.NotificationService;
+import io.debezium.pipeline.signal.actions.snapshotting.SnapshotConfiguration;
 import io.debezium.pipeline.source.AbstractSnapshotChangeEventSource;
+import io.debezium.pipeline.source.SnapshottingTask;
 import io.debezium.pipeline.source.spi.ChangeEventSource;
 import io.debezium.pipeline.source.spi.SnapshotProgressListener;
 import io.debezium.pipeline.spi.ChangeRecordEmitter;
@@ -40,6 +43,7 @@ import io.debezium.relational.RelationalSnapshotChangeEventSource;
 import io.debezium.relational.SnapshotChangeRecordEmitter;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
+import io.debezium.schema.SchemaFactory;
 import io.debezium.util.Clock;
 import io.debezium.util.ColumnUtils;
 import io.debezium.util.Strings;
@@ -52,6 +56,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
+import java.util.Collections;
 
 import static org.apache.flink.cdc.connectors.db2.source.utils.Db2Utils.buildSplitScanQuery;
 import static org.apache.flink.cdc.connectors.db2.source.utils.Db2Utils.readTableSplitDataStatement;
@@ -82,7 +87,10 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
                 snapshotSplitReadTask.execute(
                         changeEventSourceContext,
                         sourceFetchContext.getPartition(),
-                        sourceFetchContext.getOffsetContext());
+                        sourceFetchContext.getOffsetContext(),
+                        snapshotSplitReadTask.getSnapshottingTask(
+                                sourceFetchContext.getPartition(),
+                                sourceFetchContext.getOffsetContext()));
         // execute stream read task
         if (!snapshotResult.isCompletedOrSkipped()) {
             taskRunning = false;
@@ -126,9 +134,20 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
                         // Disable heartbeat event in snapshot split fetcher
                         .with(Heartbeat.HEARTBEAT_INTERVAL, 0)
                         .build();
+        // A separate connector config for the backfill: the Debezium 2.x service and bean
+        // registries live on the config object, and a freshly constructed one starts empty. The
+        // streaming source resolves nothing out of its own config today -- the SnapshotterService
+        // below is the one this fetch context already registered -- so an empty registry here is
+        // latent rather than broken. Populate it anyway: Debezium 2.x resolves more and more
+        // through these registries, and the next thing that does would fail deep inside service
+        // resolution, per record, with no hint that this config is the odd one out.
+        Db2ConnectorConfig backfillConnectorConfig = new Db2ConnectorConfig(dezConf);
+        Db2ObjectUtils.registerServiceProviders(backfillConnectorConfig);
+
         // task to read wal and backfill for current split
         return new StreamSplitReadTask(
-                new Db2ConnectorConfig(dezConf),
+                backfillConnectorConfig,
+                context.getSnapshotterService(),
                 context.getConnection(),
                 context.getMetaDataConnection(),
                 context.getEventDispatcher(),
@@ -166,7 +185,16 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
                 EventDispatcher<Db2Partition, TableId> dispatcher,
                 EventDispatcher.SnapshotReceiver<Db2Partition> snapshotReceiver,
                 SnapshotSplit snapshotSplit) {
-            super(connectorConfig, snapshotProgressListener);
+            super(
+                    connectorConfig,
+                    snapshotProgressListener,
+                    // Debezium 2.x requires a NotificationService; Flink CDC does not use
+                    // Debezium notifications, so wire an empty channel list.
+                    new NotificationService<>(
+                            Collections.emptyList(),
+                            connectorConfig,
+                            SchemaFactory.get(),
+                            dispatcher::enqueueNotification));
             this.offsetContext = previousOffset;
             this.connectorConfig = connectorConfig;
             this.databaseSchema = databaseSchema;
@@ -182,12 +210,12 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
         public SnapshotResult<Db2OffsetContext> execute(
                 ChangeEventSourceContext context,
                 Db2Partition partition,
-                Db2OffsetContext previousOffset)
+                Db2OffsetContext previousOffset,
+                SnapshottingTask snapshottingTask)
                 throws InterruptedException {
-            SnapshottingTask snapshottingTask = getSnapshottingTask(partition, previousOffset);
             final Db2SnapshotContext ctx;
             try {
-                ctx = prepare(partition);
+                ctx = prepare(partition, false);
             } catch (Exception e) {
                 LOG.error("Failed to initialize snapshot context.", e);
                 throw new RuntimeException(e);
@@ -218,13 +246,29 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
         }
 
         @Override
-        protected SnapshottingTask getSnapshottingTask(
+        public SnapshottingTask getSnapshottingTask(
                 Db2Partition partition, Db2OffsetContext previousOffset) {
-            return new SnapshottingTask(false, true);
+            // Debezium 2.x: SnapshottingTask became a top-level class and gained the data/table
+            // collection filters and the on-demand flag (1.9.8:
+            // AbstractSnapshotChangeEventSource$SnapshottingTask(boolean, boolean); 2.7.4:
+            // SnapshottingTask(boolean, boolean, List, Map, boolean)).
+            return new SnapshottingTask(
+                    false, true, Collections.emptyList(), Collections.emptyMap(), false);
         }
 
         @Override
-        protected Db2SnapshotContext prepare(Db2Partition partition) throws Exception {
+        public SnapshottingTask getBlockingSnapshottingTask(
+                Db2Partition partition,
+                Db2OffsetContext previousOffset,
+                SnapshotConfiguration snapshotConfiguration) {
+            // Flink CDC never triggers Debezium blocking snapshots (chunked snapshots are handled
+            // by the Flink source framework), so reuse the standard snapshotting task.
+            return getSnapshottingTask(partition, previousOffset);
+        }
+
+        @Override
+        protected Db2SnapshotContext prepare(Db2Partition partition, boolean onDemand)
+                throws Exception {
             return new Db2SnapshotContext(partition);
         }
 
@@ -279,8 +323,7 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
 
                 while (rs.next()) {
                     rows++;
-                    final Object[] row =
-                            jdbcConnection.rowToArray(table, databaseSchema, rs, columnArray);
+                    final Object[] row = jdbcConnection.rowToArray(table, rs, columnArray);
                     if (logTimer.expired()) {
                         long stop = clock.currentTimeInMillis();
                         LOG.info(
@@ -312,7 +355,7 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
                 Db2SnapshotContext snapshotContext, TableId tableId, Object[] row) {
             snapshotContext.offset.event(tableId, clock.currentTime());
             return new SnapshotChangeRecordEmitter<>(
-                    snapshotContext.partition, snapshotContext.offset, row, clock);
+                    snapshotContext.partition, snapshotContext.offset, row, clock, connectorConfig);
         }
 
         private Threads.Timer getTableScanLogTimer() {
@@ -324,7 +367,7 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
                         Db2Partition, Db2OffsetContext> {
 
             public Db2SnapshotContext(Db2Partition partition) throws SQLException {
-                super(partition, "");
+                super(partition, "", false);
             }
         }
     }
@@ -343,6 +386,33 @@ public class Db2ScanFetchTask extends AbstractScanFetchTask {
         @Override
         public boolean isRunning() {
             return taskRunning;
+        }
+
+        // Debezium 2.x additions: the pause/resume protocol used by blocking snapshots. Flink CDC
+        // performs chunk-based snapshots itself, so pausing is never requested.
+        @Override
+        public boolean isPaused() {
+            return false;
+        }
+
+        @Override
+        public void resumeStreaming() {
+            // no-op
+        }
+
+        @Override
+        public void waitSnapshotCompletion() {
+            // no-op
+        }
+
+        @Override
+        public void streamingPaused() {
+            // no-op
+        }
+
+        @Override
+        public void waitStreamingPaused() {
+            // no-op
         }
     }
 }

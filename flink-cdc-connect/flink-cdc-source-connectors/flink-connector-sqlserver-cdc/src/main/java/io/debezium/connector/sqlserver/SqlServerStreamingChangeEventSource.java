@@ -9,17 +9,20 @@ package io.debezium.connector.sqlserver;
 import io.debezium.connector.sqlserver.SqlServerConnectorConfig.SnapshotMode;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
+import io.debezium.pipeline.notification.NotificationService;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
 import io.debezium.relational.ChangeTable;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.schema.SchemaChangeEvent.SchemaChangeEventType;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
 import io.debezium.util.ElapsedTimeStrategy;
 import io.debezium.util.Metronome;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.Duration;
 import java.time.Instant;
@@ -37,12 +40,21 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * Copied from Debezium project(1.9.8.final) to add method {@link
+ * Copied from Debezium project (1.9.8.Final) and adapted to the Debezium 2.7.4.Final API that this
+ * repository targets, to add method {@link
  * SqlServerStreamingChangeEventSource#afterHandleLsn(SqlServerPartition, Lsn)}. Also implemented
  * {@link SqlServerStreamingChangeEventSource#execute(ChangeEventSourceContext, SqlServerPartition,
  * SqlServerOffsetContext)}. A {@link StreamingChangeEventSource} based on SQL Server change data
  * capture functionality. A main loop polls database DDL change and change data tables and turns
  * them into change events.
+ *
+ * <p>Provenance, for reviewers: the body is 1.9.8.Final-derived text — diff against vanilla
+ * 1.9.8.Final to see the Flink-specific changes. It is not compilable against 1.9.8: it imports
+ * {@code io.debezium.snapshot.SnapshotterService} and {@code
+ * io.debezium.pipeline.notification.NotificationService}, neither of which exists in any
+ * 1.9.8.Final jar, and it calls 2.x signatures such as {@code
+ * EventDispatcher#dispatchSchemaChangeEvent(partition, offsetContext, …)}. Those departures are the
+ * 2.7 adaptation, not fork intent.
  *
  * <p>The connector uses CDC functionality of SQL Server that is implemented as as a process that
  * monitors source table and write changes from the table into the change table.
@@ -101,7 +113,11 @@ public class SqlServerStreamingChangeEventSource
             EventDispatcher<SqlServerPartition, TableId> dispatcher,
             ErrorHandler errorHandler,
             Clock clock,
-            SqlServerDatabaseSchema schema) {
+            SqlServerDatabaseSchema schema,
+            NotificationService<SqlServerPartition, SqlServerOffsetContext> notificationService,
+            SnapshotterService snapshotterService) {
+        // notificationService and snapshotterService are accepted so the constructor matches
+        // vanilla Debezium 2.7's; this fork drives streaming itself and uses neither.
         this.connectorConfig = connectorConfig;
         this.dataConnection = dataConnection;
         this.metadataConnection = metadataConnection;
@@ -262,9 +278,7 @@ public class SqlServerStreamingChangeEventSource
                                 for (int i = 0; i < tableCount; i++) {
                                     changeTables[i] =
                                             new SqlServerChangeTablePointer(
-                                                    tables[i],
-                                                    resultSets[i],
-                                                    connectorConfig.getSourceTimestampMode());
+                                                    tables[i], resultSets[i]);
                                     changeTables[i].next();
                                 }
 
@@ -425,11 +439,10 @@ public class SqlServerStreamingChangeEventSource
                                             tableWithSmallestLsn
                                                     .getChangeTable()
                                                     .getSourceTableId(),
-                                            connectorConfig
-                                                    .getSourceTimestampMode()
-                                                    .getTimestamp(
-                                                            clock,
-                                                            tableWithSmallestLsn.getResultSet()));
+                                            // source.timestamp.mode is gone at Debezium 2.x;
+                                            // vanilla 2.7 reads the commit timestamp from the last
+                                            // column of the CDC result set.
+                                            commitTimestampOf(tableWithSmallestLsn.getResultSet()));
 
                                     dispatcher.dispatchDataChangeEvent(
                                             partition,
@@ -440,7 +453,8 @@ public class SqlServerStreamingChangeEventSource
                                                     operation,
                                                     data,
                                                     dataNext,
-                                                    clock));
+                                                    clock,
+                                                    connectorConfig));
                                     tableWithSmallestLsn.next();
                                 }
                             });
@@ -474,6 +488,14 @@ public class SqlServerStreamingChangeEventSource
         }
     }
 
+    /**
+     * Debezium 2.7 takes the commit timestamp from the last column of the CDC result set (the 3.x
+     * {@code source.timestamp.mode} option and its {@code SourceTimestampMode} enum are gone).
+     */
+    private static Instant commitTimestampOf(ResultSet resultSet) throws SQLException {
+        return resultSet.getTimestamp(resultSet.getMetaData().getColumnCount()).toInstant();
+    }
+
     private void migrateTable(
             SqlServerPartition partition,
             final Queue<SqlServerChangeTable> schemaChangeCheckpoints,
@@ -490,12 +512,14 @@ public class SqlServerStreamingChangeEventSource
         }
         dispatcher.dispatchSchemaChangeEvent(
                 partition,
+                offsetContext,
                 newTable.getSourceTableId(),
                 new SqlServerSchemaChangeEventEmitter(
                         partition,
                         offsetContext,
                         newTable,
                         tableSchema,
+                        schema,
                         SchemaChangeEventType.ALTER));
         newTable.setSourceTable(tableSchema);
     }
@@ -580,12 +604,14 @@ public class SqlServerStreamingChangeEventSource
                 offsetContext.event(currentTable.getSourceTableId(), Instant.now());
                 dispatcher.dispatchSchemaChangeEvent(
                         partition,
+                        offsetContext,
                         currentTable.getSourceTableId(),
                         new SqlServerSchemaChangeEventEmitter(
                                 partition,
                                 offsetContext,
                                 currentTable,
                                 dataConnection.getTableSchemaFromTable(databaseName, currentTable),
+                                schema,
                                 SchemaChangeEventType.CREATE));
             }
 

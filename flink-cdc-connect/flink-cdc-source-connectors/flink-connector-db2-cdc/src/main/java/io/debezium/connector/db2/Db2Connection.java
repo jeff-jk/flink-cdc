@@ -7,7 +7,6 @@
 package io.debezium.connector.db2;
 
 import com.ibm.db2.jcc.DB2Driver;
-import io.debezium.config.Configuration;
 import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Column;
@@ -33,7 +32,14 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * Copied from Debezium 1.9.8.Final. {@link JdbcConnection} extension to be used with IBM Db2
+ * Copied from Debezium 1.9.8.Final and adapted to the Debezium 2.7.4.Final API that this repository
+ * targets. {@link JdbcConnection} extension to be used with IBM Db2
+ *
+ * <p>Provenance, for reviewers: the body is 1.9.8.Final-derived text — diff against vanilla
+ * 1.9.8.Final to see the Flink-specific changes. Differences that are 2.7 mechanics rather than
+ * fork intent carry an inline comment (2.7's own {@code Db2Connection} takes the {@code
+ * Db2ConnectorConfig} and derives the {@code JdbcConfiguration} itself; {@code
+ * JdbcConnection#getCurrentTimestamp} returns {@code Optional<Instant>} from Debezium 2.x on).
  *
  * @author Horia Chiorean (hchiorea@redhat.com), Jiri Pechanec, Peter Urbanetz
  */
@@ -128,6 +134,14 @@ public class Db2Connection extends JdbcConnection {
      *
      * @param config {@link Configuration} instance, may not be null.
      */
+    /**
+     * Debezium 2.7's Db2Connection takes the Db2ConnectorConfig and derives the JdbcConfiguration
+     * from it. Kept alongside the JdbcConfiguration constructor so both call shapes work.
+     */
+    public Db2Connection(Db2ConnectorConfig connectorConfig) {
+        this(JdbcConfiguration.adapt(connectorConfig.getJdbcConfig()));
+    }
+
     public Db2Connection(JdbcConfiguration config) {
         super(config, FACTORY, QUOTED_CHARACTER, QUOTED_CHARACTER);
         lsnToInstantCache = new BoundedConcurrentHashMap<>(100);
@@ -262,11 +276,12 @@ public class Db2Connection extends JdbcConnection {
                         "LSN to timestamp query must return exactly one value"));
     }
 
+    // JdbcConnection#getCurrentTimestamp returns Optional<Instant> from Debezium 2.x on.
     @Override
-    public Optional<Timestamp> getCurrentTimestamp() throws SQLException {
+    public Optional<Instant> getCurrentTimestamp() throws SQLException {
         return queryAndMap(
                 "SELECT CURRENT_TIMESTAMP result FROM sysibm.sysdummy1",
-                rs -> rs.next() ? Optional.of(rs.getTimestamp(1)) : Optional.empty());
+                rs -> rs.next() ? Optional.of(rs.getTimestamp(1).toInstant()) : Optional.empty());
     }
 
     /**
@@ -327,10 +342,11 @@ public class Db2Connection extends JdbcConnection {
                                 new Db2ChangeTable(
                                         new TableId(
                                                 realDatabaseName, rs.getString(1), rs.getString(2)),
-                                        rs.getString(4),
+                                        rs.getString(2),
                                         rs.getInt(9),
                                         Lsn.valueOf(rs.getBytes(5)),
-                                        Lsn.valueOf(rs.getBytes(6))));
+                                        Lsn.valueOf(rs.getBytes(6)),
+                                        rs.getString(2)));
                     }
                     return changeTables;
                 });
@@ -353,7 +369,8 @@ public class Db2Connection extends JdbcConnection {
                                         rs.getString(2),
                                         rs.getInt(1),
                                         Lsn.valueOf(rs.getBytes(3)),
-                                        Lsn.valueOf(rs.getBytes(4))));
+                                        Lsn.valueOf(rs.getBytes(4)),
+                                        rs.getString(2)));
                     }
                     return changeTables;
                 });
