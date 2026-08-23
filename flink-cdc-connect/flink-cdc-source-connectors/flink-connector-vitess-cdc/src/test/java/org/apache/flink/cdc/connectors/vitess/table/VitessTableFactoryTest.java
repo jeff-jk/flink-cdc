@@ -96,6 +96,8 @@ class VitessTableFactoryTest {
         Map<String, String> options = getAllOptions();
         options.put("port", "5444");
         options.put("decoding.plugin.name", "wal2json");
+        // "never" is still a declared VitessConnectorConfig.SnapshotMode constant in Debezium
+        // 2.7.4 (the enum is exactly {INITIAL, NEVER}); it is "no_data" that Vitess would discard.
         options.put("debezium.snapshot.mode", "never");
         options.put("name", "flink");
         options.put("tablet-type", "MASTER");
