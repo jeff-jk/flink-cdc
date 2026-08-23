@@ -22,6 +22,7 @@ import org.apache.flink.cdc.common.event.SchemaChangeEvent;
 import io.debezium.antlr.AntlrDdlParserListener;
 import io.debezium.antlr.DataTypeResolver;
 import io.debezium.connector.mysql.antlr.MySqlAntlrDdlParser;
+import io.debezium.connector.mysql.charset.MySqlCharsetRegistry;
 import io.debezium.ddl.parser.mysql.generated.MySqlParser;
 import io.debezium.relational.Tables;
 
@@ -40,7 +41,21 @@ public class CustomMySqlAntlrDdlParser extends MySqlAntlrDdlParser {
 
     public CustomMySqlAntlrDdlParser(
             boolean includeComments, boolean tinyInt1isBit, boolean isTableIdCaseInsensitive) {
-        super(true, false, includeComments, null, Tables.TableFilter.includeAll());
+        // From Debezium 2.7 MySqlAntlrDdlParser takes a BinlogCharsetRegistry as its last
+        // argument, and dereferences it unguarded in extractCharset() whenever a column
+        // carries COLLATE without CHARACTER SET. Debezium's own construction path
+        // (MySqlDatabaseSchema#createDdlParser) resolves it from the connector config's
+        // ServiceRegistry; this parser is built outside any Debezium engine, so it has to
+        // supply the registry itself. MySqlCharsetRegistryServiceProvider#createService
+        // ignores both its Configuration and its ServiceRegistry and returns exactly
+        // `new MySqlCharsetRegistry()`, so this is the same instance Debezium would inject.
+        super(
+                true,
+                false,
+                includeComments,
+                null,
+                Tables.TableFilter.includeAll(),
+                new MySqlCharsetRegistry());
         this.parsedEvents = new LinkedList<>();
         this.tinyInt1isBit = tinyInt1isBit;
         this.isTableIdCaseInsensitive = isTableIdCaseInsensitive;
