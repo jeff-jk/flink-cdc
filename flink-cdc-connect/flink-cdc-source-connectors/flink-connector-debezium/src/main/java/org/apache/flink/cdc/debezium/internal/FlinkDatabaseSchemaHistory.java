@@ -23,14 +23,15 @@ import io.debezium.config.Configuration;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
 import io.debezium.relational.ddl.DdlParser;
-import io.debezium.relational.history.DatabaseHistory;
-import io.debezium.relational.history.DatabaseHistoryException;
-import io.debezium.relational.history.DatabaseHistoryListener;
 import io.debezium.relational.history.HistoryRecord;
 import io.debezium.relational.history.HistoryRecordComparator;
+import io.debezium.relational.history.SchemaHistory;
+import io.debezium.relational.history.SchemaHistoryException;
+import io.debezium.relational.history.SchemaHistoryListener;
 import io.debezium.relational.history.TableChanges;
 import io.debezium.schema.DatabaseSchema;
 
+import java.time.Instant;
 import java.util.Collection;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -51,30 +52,27 @@ import static org.apache.flink.cdc.debezium.utils.DatabaseHistoryUtil.retrieveHi
  * FlinkDatabaseHistory}. Because it only maintains the latest schema of the table rather than all
  * history DDLs, it's useful to prevent OOM when meet massive history DDLs.
  */
-public class FlinkDatabaseSchemaHistory implements DatabaseHistory {
+public class FlinkDatabaseSchemaHistory implements SchemaHistory {
 
-    public static final String DATABASE_HISTORY_INSTANCE_NAME = "database.history.instance.name";
+    public static final String DATABASE_HISTORY_INSTANCE_NAME =
+            "schema.history.internal.instance.name";
 
     private final FlinkJsonTableChangeSerializer tableChangesSerializer =
             new FlinkJsonTableChangeSerializer();
 
     private ConcurrentMap<TableId, SchemaRecord> latestTables;
     private String instanceName;
-    private DatabaseHistoryListener listener;
-    private boolean storeOnlyMonitoredTablesDdl;
-    private boolean skipUnparseableDDL;
+    private SchemaHistoryListener listener;
     private boolean useCatalogBeforeSchema;
 
     @Override
     public void configure(
             Configuration config,
             HistoryRecordComparator comparator,
-            DatabaseHistoryListener listener,
+            SchemaHistoryListener listener,
             boolean useCatalogBeforeSchema) {
         this.instanceName = config.getString(DATABASE_HISTORY_INSTANCE_NAME);
         this.listener = listener;
-        this.storeOnlyMonitoredTablesDdl = config.getBoolean(STORE_ONLY_MONITORED_TABLES_DDL);
-        this.skipUnparseableDDL = config.getBoolean(SKIP_UNPARSEABLE_DDL_STATEMENTS);
         this.useCatalogBeforeSchema = useCatalogBeforeSchema;
 
         // recover
@@ -98,7 +96,7 @@ public class FlinkDatabaseSchemaHistory implements DatabaseHistory {
     @Override
     public void record(
             Map<String, ?> source, Map<String, ?> position, String databaseName, String ddl)
-            throws DatabaseHistoryException {
+            throws SchemaHistoryException {
         throw new UnsupportedOperationException(
                 String.format(
                         "The %s cannot work with 'debezium.internal.implementation' = 'legacy',"
@@ -114,8 +112,9 @@ public class FlinkDatabaseSchemaHistory implements DatabaseHistory {
             String databaseName,
             String schemaName,
             String ddl,
-            TableChanges changes)
-            throws DatabaseHistoryException {
+            TableChanges changes,
+            Instant timestamp)
+            throws SchemaHistoryException {
         for (TableChanges.TableChange change : changes) {
             switch (change.getType()) {
                 case CREATE:
@@ -134,7 +133,8 @@ public class FlinkDatabaseSchemaHistory implements DatabaseHistory {
             }
         }
         listener.onChangeApplied(
-                new HistoryRecord(source, position, databaseName, schemaName, ddl, changes));
+                new HistoryRecord(
+                        source, position, databaseName, schemaName, ddl, changes, timestamp));
     }
 
     @Override
@@ -186,16 +186,14 @@ public class FlinkDatabaseSchemaHistory implements DatabaseHistory {
         // do nothing
     }
 
-    @Override
-    public boolean storeOnlyCapturedTables() {
-        return storeOnlyMonitoredTablesDdl;
-    }
-
-    @Override
-    public boolean skipUnparseableDdlStatements() {
-        return skipUnparseableDDL;
-    }
-
+    // NOTE: storeOnlyCapturedTables() / skipUnparseableDdlStatements() used to be overridden here.
+    // In Debezium 1.9 they were declared on io.debezium.relational.history.DatabaseHistory, i.e. on
+    // this interface. In 3.x they live on io.debezium.schema.HistorizedDatabaseSchema, and
+    // HistorizedRelationalDatabaseSchema answers them from
+    // HistorizedRelationalDatabaseConnectorConfig instead of from the history implementation. The
+    // config reads the very same SchemaHistory Field objects, so the keys and defaults are
+    // unchanged and dropping the overrides is behaviour-preserving; keeping them would only leave
+    // unreachable methods that read fields nothing else uses.
     /**
      * Determine whether the {@link FlinkDatabaseSchemaHistory} is compatible with the specified
      * state.
