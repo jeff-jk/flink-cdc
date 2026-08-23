@@ -21,23 +21,23 @@ import org.apache.flink.cdc.common.event.SchemaChangeEvent;
 
 import io.debezium.antlr.AntlrDdlParserListener;
 import io.debezium.antlr.ProxyParseTreeListenerUtil;
-import io.debezium.connector.mysql.antlr.MySqlAntlrDdlParser;
-import io.debezium.connector.mysql.antlr.listener.AlterTableParserListener;
-import io.debezium.connector.mysql.antlr.listener.AlterViewParserListener;
-import io.debezium.connector.mysql.antlr.listener.CreateAndAlterDatabaseParserListener;
-import io.debezium.connector.mysql.antlr.listener.CreateTableParserListener;
-import io.debezium.connector.mysql.antlr.listener.CreateUniqueIndexParserListener;
-import io.debezium.connector.mysql.antlr.listener.CreateViewParserListener;
-import io.debezium.connector.mysql.antlr.listener.DropDatabaseParserListener;
-import io.debezium.connector.mysql.antlr.listener.DropTableParserListener;
-import io.debezium.connector.mysql.antlr.listener.DropViewParserListener;
-import io.debezium.connector.mysql.antlr.listener.MySqlAntlrDdlParserListener;
-import io.debezium.connector.mysql.antlr.listener.RenameTableParserListener;
-import io.debezium.connector.mysql.antlr.listener.SetStatementParserListener;
-import io.debezium.connector.mysql.antlr.listener.TruncateTableParserListener;
-import io.debezium.connector.mysql.antlr.listener.UseStatementParserListener;
-import io.debezium.ddl.parser.mysql.generated.MySqlParser;
-import io.debezium.ddl.parser.mysql.generated.MySqlParserBaseListener;
+import io.debezium.connector.mysql.antlr.MySqlPtAntlrDdlParser;
+import io.debezium.connector.mysql.antlr.listener.legacy.AlterTableParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.AlterViewParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.CreateAndAlterDatabaseParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.CreateTableParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.CreateUniqueIndexParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.CreateViewParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.DropDatabaseParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.DropTableParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.DropViewParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.MySqlAntlrDdlParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.RenameTableParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.SetStatementParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.TruncateTableParserListener;
+import io.debezium.connector.mysql.antlr.listener.legacy.UseStatementParserListener;
+import io.debezium.ddl.parser.mysql.legacy.MySqlParser;
+import io.debezium.ddl.parser.mysql.legacy.MySqlParserBaseListener;
 import io.debezium.text.ParsingException;
 import org.antlr.v4.runtime.ParserRuleContext;
 import org.antlr.v4.runtime.tree.ErrorNode;
@@ -51,7 +51,9 @@ import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 
 /**
- * Copied from {@link MySqlAntlrDdlParserListener} in Debezium 1.9.8.final.
+ * Copied from {@link MySqlAntlrDdlParserListener} in Debezium 3.6.1.Final (the
+ * Positive-Technologies-grammar variant, {@code
+ * io.debezium.connector.mysql.antlr.listener.legacy}).
  *
  * <p>This listener's constructor will use some modified listener.
  */
@@ -75,7 +77,7 @@ public class CustomMySqlAntlrDdlParserListener extends MySqlParserBaseListener
     private final Collection<ParsingException> errors = new ArrayList<>();
 
     public CustomMySqlAntlrDdlParserListener(
-            MySqlAntlrDdlParser parser,
+            MySqlPtAntlrDdlParser parser,
             LinkedList<SchemaChangeEvent> parsedEvents,
             boolean tinyInt1isBit,
             boolean isTableIdCaseInsensitive) {

@@ -30,6 +30,8 @@ import javax.annotation.Nullable;
 
 import java.util.List;
 
+import static io.debezium.relational.RelationalDatabaseConnectorConfig.DATABASE_NAME;
+
 /** {@link MetadataAccessor} for {@link MySqlDataSource}. */
 @Internal
 public class MySqlMetadataAccessor implements MetadataAccessor {
@@ -40,8 +42,13 @@ public class MySqlMetadataAccessor implements MetadataAccessor {
 
     public MySqlMetadataAccessor(MySqlSourceConfig sourceConfig) {
         this.sourceConfig = sourceConfig;
+        // Debezium 3.x's MySqlPartition carries the database name in addition to the server name.
+        // Matches how flink-connector-mysql-cdc builds its partitions (MySqlSourceReader,
+        // MySqlSnapshotSplitAssigner, StatefulTaskContext).
         this.partition =
-                new MySqlPartition(sourceConfig.getMySqlConnectorConfig().getLogicalName());
+                new MySqlPartition(
+                        sourceConfig.getMySqlConnectorConfig().getLogicalName(),
+                        sourceConfig.getDbzConfiguration().getString(DATABASE_NAME.name()));
     }
 
     /**

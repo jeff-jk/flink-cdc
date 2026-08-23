@@ -318,7 +318,7 @@ ChangeStream 需要 MongoDB 以副本集或者分片模式运行，本地测试�
 
 ### Q2: 作业报错 Caused by: io.debezium.DebeziumException: Supplemental logging not configured for table xxx. Use command: ALTER TABLE xxx ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS， 怎么办呢？
 
-对于 oracle11 版本，debezium 会默认把 tableIdCaseInsensitive 设置为true, 导致表名被更新为小写，因此在oracle中查询不到 这个表补全日志设置，导致误报这个Supplemental logging not configured for table 错误”。 添加 debezium 的配置项 'database.tablename.case.insensitive' = 'false'， 如果使用 SQL 的方式，则在表的 option 中添加配置项 'debezium.database.tablename.case.insensitive' = 'false'
+对于 oracle11 版本，debezium 会默认把 tableIdCaseInsensitive 设置为 true，导致表名被更新为小写，因此在 Oracle 中查询不到该表的补全日志设置，从而误报 Supplemental logging not configured for table 错误。Debezium 3.x 已经移除了 `database.tablename.case.insensitive` 配置项，Flink CDC 现在会在作业提交时直接拒绝该配置，而不是让它被静默忽略。Debezium 3.x 会根据数据库自身来判断表名大小写敏感性，因此在受支持的 Oracle 版本上无需任何配置。如果仍在使用 Oracle 11 并遇到该错误，请升级数据库，或使用仍带有该绕过方案的旧版本 Flink CDC。
 
 ### Q3: Oracle CDC 如何切换成 XStream 的方式？
 

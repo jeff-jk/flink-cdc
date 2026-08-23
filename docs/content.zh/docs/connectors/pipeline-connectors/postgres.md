@@ -230,7 +230,7 @@ pipeline:
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
       <td>将 Debezium 的属性传递给 Debezium 嵌入式引擎，该引擎用于从 Postgres 服务器捕获数据更改。
-          例如: <code>'debezium.snapshot.mode' = 'never'</code>.
+          例如: <code>'debezium.snapshot.mode' = 'no_data'</code>.
           查看更多关于 <a href="https://debezium.io/documentation/reference/1.9/connectors/postgresql.html"> Debezium 的  Postgres 连接器属性</a></td> 
     </tr>
     <tr>

@@ -22,9 +22,11 @@ import org.apache.flink.cdc.common.configuration.Configuration;
 import org.apache.flink.cdc.common.factories.Factory;
 import org.apache.flink.cdc.connectors.mysql.factory.MySqlDataSourceFactory;
 import org.apache.flink.cdc.connectors.mysql.testutils.UniqueDatabase;
+import org.apache.flink.cdc.debezium.table.DebeziumOptions;
 import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.ObjectPath;
 
+import io.debezium.connector.mysql.MySqlConnectorConfig;
 import org.junit.jupiter.api.Test;
 
 import java.sql.Connection;
@@ -74,6 +76,50 @@ class MySqlDataSourceFactoryTest extends MySqlSourceTestBase {
         MySqlDataSource dataSource = (MySqlDataSource) factory.createDataSource(context);
         assertThat(dataSource.getSourceConfig().getTableList())
                 .isEqualTo(Arrays.asList(inventoryDatabase.getDatabaseName() + ".products"));
+    }
+
+    @Test
+    void testDdlParserTypeIsPinnedToLegacyGrammar() {
+        inventoryDatabase.createAndInitialize();
+        Map<String, String> options = new HashMap<>();
+        options.put(HOSTNAME.key(), MYSQL_CONTAINER.getHost());
+        options.put(PORT.key(), String.valueOf(MYSQL_CONTAINER.getDatabasePort()));
+        options.put(USERNAME.key(), TEST_USER);
+        options.put(PASSWORD.key(), TEST_PASSWORD);
+        options.put(TABLES.key(), inventoryDatabase.getDatabaseName() + ".prod\\.*");
+        Factory.Context context = new MockContext(Configuration.fromMap(options));
+
+        MySqlDataSource dataSource =
+                (MySqlDataSource) new MySqlDataSourceFactory().createDataSource(context);
+
+        // Debezium 3.x defaults `ddl.parser.type` to the Oracle-MySQL grammar, but this
+        // connector's DDL listeners (CustomMySqlAntlrDdlParser and friends) are bound to the
+        // Positive Technologies grammar. If Debezium's own schema model used the other grammar the
+        // two would drift apart, so the factory pins it.
+        assertThat(dataSource.getSourceConfig().getMySqlConnectorConfig().getDdlParserType())
+                .isEqualTo(MySqlConnectorConfig.DdlParserType.LEGACY);
+    }
+
+    @Test
+    void testDdlParserTypeCanBeOverriddenByUser() {
+        inventoryDatabase.createAndInitialize();
+        Map<String, String> options = new HashMap<>();
+        options.put(HOSTNAME.key(), MYSQL_CONTAINER.getHost());
+        options.put(PORT.key(), String.valueOf(MYSQL_CONTAINER.getDatabasePort()));
+        options.put(USERNAME.key(), TEST_USER);
+        options.put(PASSWORD.key(), TEST_PASSWORD);
+        options.put(TABLES.key(), inventoryDatabase.getDatabaseName() + ".prod\\.*");
+        options.put(
+                DebeziumOptions.DEBEZIUM_OPTIONS_PREFIX
+                        + MySqlConnectorConfig.DDL_PARSER_TYPE.name(),
+                MySqlConnectorConfig.DdlParserType.DEFAULT.getValue());
+        Factory.Context context = new MockContext(Configuration.fromMap(options));
+
+        MySqlDataSource dataSource =
+                (MySqlDataSource) new MySqlDataSourceFactory().createDataSource(context);
+
+        assertThat(dataSource.getSourceConfig().getMySqlConnectorConfig().getDdlParserType())
+                .isEqualTo(MySqlConnectorConfig.DdlParserType.DEFAULT);
     }
 
     @Test

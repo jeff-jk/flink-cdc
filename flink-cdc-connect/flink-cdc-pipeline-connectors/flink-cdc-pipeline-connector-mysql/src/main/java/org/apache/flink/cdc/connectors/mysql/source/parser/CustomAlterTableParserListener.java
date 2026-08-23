@@ -29,10 +29,10 @@ import org.apache.flink.cdc.common.event.TruncateTableEvent;
 import org.apache.flink.cdc.common.schema.Schema;
 import org.apache.flink.cdc.common.types.DataType;
 
-import io.debezium.connector.mysql.antlr.MySqlAntlrDdlParser;
-import io.debezium.connector.mysql.antlr.listener.AlterTableParserListener;
-import io.debezium.ddl.parser.mysql.generated.MySqlParser;
-import io.debezium.ddl.parser.mysql.generated.MySqlParserBaseListener;
+import io.debezium.connector.mysql.antlr.MySqlPtAntlrDdlParser;
+import io.debezium.connector.mysql.antlr.listener.legacy.AlterTableParserListener;
+import io.debezium.ddl.parser.mysql.legacy.MySqlParser;
+import io.debezium.ddl.parser.mysql.legacy.MySqlParserBaseListener;
 import io.debezium.relational.Column;
 import io.debezium.relational.ColumnEditor;
 import io.debezium.relational.Table;
@@ -54,14 +54,18 @@ import java.util.stream.Collectors;
 
 import static org.apache.flink.cdc.connectors.mysql.utils.MySqlTypeUtils.fromDbzColumn;
 
-/** Copied from {@link AlterTableParserListener} in Debezium 1.9.8.Final. */
+/**
+ * Copied from {@link AlterTableParserListener} in Debezium 3.6.1.Final (the
+ * Positive-Technologies-grammar variant, {@code
+ * io.debezium.connector.mysql.antlr.listener.legacy}).
+ */
 public class CustomAlterTableParserListener extends MySqlParserBaseListener {
 
     private static final int STARTING_INDEX = 1;
 
     private static final Logger LOG = LoggerFactory.getLogger(CustomAlterTableParserListener.class);
 
-    private final MySqlAntlrDdlParser parser;
+    private final MySqlPtAntlrDdlParser parser;
     private final List<ParseTreeListener> listeners;
     private final LinkedList<SchemaChangeEvent> changes;
     private final boolean tinyInt1isBit;
@@ -73,7 +77,7 @@ public class CustomAlterTableParserListener extends MySqlParserBaseListener {
     private int parsingColumnIndex = STARTING_INDEX;
 
     public CustomAlterTableParserListener(
-            MySqlAntlrDdlParser parser,
+            MySqlPtAntlrDdlParser parser,
             List<ParseTreeListener> listeners,
             LinkedList<SchemaChangeEvent> changes,
             boolean tinyInt1isBit,
@@ -96,7 +100,8 @@ public class CustomAlterTableParserListener extends MySqlParserBaseListener {
                             tableId,
                             original.columns(),
                             original.primaryKeyColumnNames(),
-                            original.defaultCharsetName());
+                            original.defaultCharsetName(),
+                            original.attributes());
             parser.signalCreateTable(tableId, ctx);
             Schema.Builder builder = Schema.newBuilder();
             original.columns().forEach(column -> builder.column(toCdcColumn(column)));
@@ -170,7 +175,17 @@ public class CustomAlterTableParserListener extends MySqlParserBaseListener {
     public void enterColumnDeclaration(MySqlParser.ColumnDeclarationContext ctx) {
         parser.runIfNotNull(
                 () -> {
-                    String columnName = parser.parseName(ctx.uid());
+                    // Debezium 3.x widened the `columnDeclaration` rule from `uid columnDefinition`
+                    // to `fullColumnName columnDefinition`, so the column name now sits either on
+                    // the leading uid or on the last dotted id. Mirrors
+                    // io.debezium.connector.mysql.antlr.listener.legacy.TableCommonParserListener.
+                    MySqlParser.FullColumnNameContext fullColumnNameContext = ctx.fullColumnName();
+                    List<MySqlParser.DottedIdContext> dottedIds = fullColumnNameContext.dottedId();
+                    MySqlParser.UidContext uidContext =
+                            dottedIds.isEmpty()
+                                    ? fullColumnNameContext.uid()
+                                    : dottedIds.get(dottedIds.size() - 1).uid();
+                    String columnName = parser.removeRepeatedBacktick(parser.parseName(uidContext));
                     ColumnEditor columnEditor = Column.editor().name(columnName);
                     if (columnDefinitionListener == null) {
                         columnDefinitionListener =

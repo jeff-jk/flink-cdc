@@ -36,7 +36,8 @@ import org.apache.flink.cdc.debezium.DebeziumDeserializationSchema;
 import org.apache.flink.cdc.debezium.event.DebeziumEventDeserializationSchema;
 import org.apache.flink.connector.base.source.reader.RecordEmitter;
 
-import io.debezium.connector.mysql.antlr.MySqlAntlrDdlParser;
+import io.debezium.connector.mysql.antlr.MySqlPtAntlrDdlParser;
+import io.debezium.connector.mysql.charset.MySqlCharsetRegistry;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Column;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
@@ -74,7 +75,7 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
     private static final Logger LOG = LoggerFactory.getLogger(MySqlPipelineRecordEmitter.class);
 
     private final MySqlSourceConfig sourceConfig;
-    private MySqlAntlrDdlParser mySqlAntlrDdlParser;
+    private MySqlPtAntlrDdlParser mySqlAntlrDdlParser;
 
     // Used when startup mode is initial
     private Set<TableId> alreadySendCreateTableTables;
@@ -297,14 +298,14 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
     }
 
     private synchronized Table parseDdl(String ddlStatement, TableId tableId) {
-        MySqlAntlrDdlParser mySqlAntlrDdlParser = getParser();
+        MySqlPtAntlrDdlParser mySqlAntlrDdlParser = getParser();
         mySqlAntlrDdlParser.setCurrentDatabase(tableId.catalog());
         Tables tables = new Tables();
         mySqlAntlrDdlParser.parse(ddlStatement, tables);
         return tables.forTable(tableId);
     }
 
-    private synchronized MySqlAntlrDdlParser getParser() {
+    private synchronized MySqlPtAntlrDdlParser getParser() {
         if (mySqlAntlrDdlParser == null) {
             boolean includeComments =
                     sourceConfig
@@ -313,9 +314,17 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
                                     RelationalDatabaseConnectorConfig.INCLUDE_SCHEMA_COMMENTS
                                             .name(),
                                     false);
+            // Must be the Positive-Technologies-grammar parser, matching
+            // CustomMySqlAntlrDdlParser and the `ddl.parser.type=legacy` pinned by
+            // MySqlDataSourceFactory, so that every DDL parse in this connector yields the
+            // same relational model.
             mySqlAntlrDdlParser =
-                    new MySqlAntlrDdlParser(
-                            true, false, includeComments, null, Tables.TableFilter.includeAll());
+                    new MySqlPtAntlrDdlParser(
+                            true,
+                            false,
+                            includeComments,
+                            Tables.TableFilter.includeAll(),
+                            new MySqlCharsetRegistry());
         }
         return mySqlAntlrDdlParser;
     }
