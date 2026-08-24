@@ -894,29 +894,9 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         // events from existing events by timestamp.
         Thread.sleep(2000);
 
-        // Capture current timestamp now, placed one second into the two-second gap opened above
-        // rather than at its end.
-        //
-        // The value is handed to StartupOptions.timestamp() and ends up in the predicate that
-        // BinlogSplitReader#createEventFilter installs for TIMESTAMP startup, which drops every row
-        // mutation whose *binlog event header* timestamp - a whole second stamped by the MySQL
-        // server, from the server's clock - is below it. Taking the instant from the host clock and
-        // then asserting on events the test is about to write therefore requires the host and the
-        // database container to agree on the current second; when they disagree by as little as one
-        // second in the unfavourable direction, the events this test produces fall below the
-        // threshold, the filter drops them, and the reader legitimately returns nothing at all.
-        // That
-        // is how these two tests used to fail intermittently, and the tell is a result list holding
-        // a
-        // *suffix* of the expected records (or none of them) rather than a prefix.
-        //
-        // The sleep above exists precisely to separate the events that follow from the ones that
-        // precede them by more than a second, so the safe place for the boundary is inside that
-        // gap:
-        // everything written before it is at least two seconds older, and everything written after
-        // it
-        // stays above the threshold even with a second of clock skew either way.
-        long startTimestamp = System.currentTimeMillis() - 1000;
+        // Capture the boundary now, one second into the two-second gap opened above rather than at
+        // its end, and read it FROM THE SERVER - see currentServerTimeMillis().
+        long startTimestamp = currentServerTimeMillis() - 1000;
 
         // Create a new config to start reading from the offset captured above
         MySqlSourceConfig sourceConfig =
@@ -975,29 +955,9 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
         // events from existing events by timestamp.
         Thread.sleep(2000);
 
-        // Capture current timestamp now, placed one second into the two-second gap opened above
-        // rather than at its end.
-        //
-        // The value is handed to StartupOptions.timestamp() and ends up in the predicate that
-        // BinlogSplitReader#createEventFilter installs for TIMESTAMP startup, which drops every row
-        // mutation whose *binlog event header* timestamp - a whole second stamped by the MySQL
-        // server, from the server's clock - is below it. Taking the instant from the host clock and
-        // then asserting on events the test is about to write therefore requires the host and the
-        // database container to agree on the current second; when they disagree by as little as one
-        // second in the unfavourable direction, the events this test produces fall below the
-        // threshold, the filter drops them, and the reader legitimately returns nothing at all.
-        // That
-        // is how these two tests used to fail intermittently, and the tell is a result list holding
-        // a
-        // *suffix* of the expected records (or none of them) rather than a prefix.
-        //
-        // The sleep above exists precisely to separate the events that follow from the ones that
-        // precede them by more than a second, so the safe place for the boundary is inside that
-        // gap:
-        // everything written before it is at least two seconds older, and everything written after
-        // it
-        // stays above the threshold even with a second of clock skew either way.
-        long startTimestamp = System.currentTimeMillis() - 1000;
+        // Capture the boundary now, one second into the two-second gap opened above rather than at
+        // its end, and read it FROM THE SERVER - see currentServerTimeMillis().
+        long startTimestamp = currentServerTimeMillis() - 1000;
 
         // Create a new config to start reading from the offset captured above
         MySqlSourceConfig sourceConfig =
@@ -1442,6 +1402,40 @@ class BinlogSplitReaderTest extends MySqlSourceTestBase {
                                 sourceConfig, binaryLogClient, mySqlConnection)
                         : new StatefulTaskContext(sourceConfig, binaryLogClient, mySqlConnection),
                 0);
+    }
+
+    /**
+     * The current instant according to the MySQL server, in milliseconds.
+     *
+     * <p>The two TIMESTAMP-startup tests hand their boundary to {@link StartupOptions#timestamp},
+     * so it ends up in the predicate {@code BinlogSplitReader#createEventFilter} installs, which
+     * keeps a row mutation only when its <em>binlog event header</em> timestamp is at or above the
+     * boundary. Those header timestamps are whole seconds stamped by the MySQL server from the
+     * server's own clock, so sampling the boundary from the host clock makes the tests depend on
+     * the host and the container agreeing on the current second - and there is only about one
+     * second of margin either side of it. Skew in either direction breaks a test, in opposite ways:
+     *
+     * <ul>
+     *   <li>host <em>ahead</em> of the server: the boundary lands above the events the test is
+     *       about to write, the filter drops them, and the result list is a short suffix of the
+     *       expectation, or empty;
+     *   <li>host <em>behind</em> the server: the boundary lands below the rows written before the
+     *       gap, the filter keeps them too, and the result list carries the whole pre-boundary
+     *       history in front of the expectation.
+     * </ul>
+     *
+     * <p>Reading the boundary off the server removes the skew term entirely rather than assuming it
+     * is small: both the boundary and the header timestamps then come from the same clock, and the
+     * only margin that has to hold is the {@code Thread.sleep} that separates the two groups of
+     * events.
+     */
+    private long currentServerTimeMillis() throws Exception {
+        return mySqlConnection.queryAndMap(
+                "SELECT UNIX_TIMESTAMP()",
+                rs -> {
+                    rs.next();
+                    return rs.getLong(1) * 1000L;
+                });
     }
 
     private MySqlBinlogSplit createBinlogSplit(MySqlSourceConfig sourceConfig) throws Exception {
