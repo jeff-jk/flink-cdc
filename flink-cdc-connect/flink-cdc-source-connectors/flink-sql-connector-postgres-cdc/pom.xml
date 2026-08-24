@@ -54,7 +54,16 @@ limitations under the License.
                                 <includes>
                                     <include>io.debezium:debezium-api</include>
                                     <include>io.debezium:debezium-embedded</include>
+                                    <!-- debezium-core is a real artifact again at Debezium 2.7,
+                                         so the 3.x debezium-connector-common rename does not
+                                         apply. The schema-history implementations have still
+                                         left debezium-core by 2.7 though, so the two
+                                         debezium-storage-* artifacts below must stay listed or
+                                         the uber jar ships with no schema history at all,
+                                         silently, on a green build. -->
                                     <include>io.debezium:debezium-core</include>
+                                    <include>io.debezium:debezium-storage-file</include>
+                                    <include>io.debezium:debezium-storage-kafka</include>
                                     <include>io.debezium:debezium-connector-postgres</include>
                                     <include>org.apache.flink:flink-cdc-base</include>
                                     <include>org.apache.flink:flink-cdc-common</include>

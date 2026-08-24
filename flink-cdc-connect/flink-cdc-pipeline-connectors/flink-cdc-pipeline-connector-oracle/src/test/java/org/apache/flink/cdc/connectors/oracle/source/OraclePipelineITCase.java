@@ -143,7 +143,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
         dbzProperties.setProperty("database.connection.adapter", "logminer");
         dbzProperties.setProperty("log.mining.strategy", "online_catalog");
         dbzProperties.setProperty("snapshot.locking.mode", "none");
-        dbzProperties.setProperty("database.history.store.only.captured.tables.ddl", "true");
+        dbzProperties.setProperty("schema.history.internal.store.only.captured.tables.ddl", "true");
         dbzProperties.setProperty("include.schema.changes", "true");
         OracleSourceConfigFactory configFactory = new OracleSourceConfigFactory();
         configFactory.username(CONNECTOR_USER);
@@ -599,7 +599,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
         dbzProperties.setProperty("database.connection.adapter", "logminer");
         dbzProperties.setProperty("log.mining.strategy", "online_catalog");
         dbzProperties.setProperty("snapshot.locking.mode", "none");
-        dbzProperties.setProperty("database.history.store.only.captured.tables.ddl", "true");
+        dbzProperties.setProperty("schema.history.internal.store.only.captured.tables.ddl", "true");
         dbzProperties.setProperty("include.schema.changes", "true");
         OracleSourceConfigFactory configFactory = new OracleSourceConfigFactory();
         configFactory.username(CONNECTOR_USER);
@@ -726,7 +726,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
         dbzProperties.setProperty("database.connection.adapter", "logminer");
         dbzProperties.setProperty("log.mining.strategy", "online_catalog");
         dbzProperties.setProperty("snapshot.locking.mode", "none");
-        dbzProperties.setProperty("database.history.store.only.captured.tables.ddl", "true");
+        dbzProperties.setProperty("schema.history.internal.store.only.captured.tables.ddl", "true");
         dbzProperties.setProperty("include.schema.changes", "true");
         OracleSourceConfigFactory configFactory = new OracleSourceConfigFactory();
         configFactory
@@ -1262,7 +1262,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
         dbzProperties.setProperty("database.connection.adapter", "logminer");
         dbzProperties.setProperty("log.mining.strategy", "online_catalog");
         dbzProperties.setProperty("snapshot.locking.mode", "none");
-        dbzProperties.setProperty("database.history.store.only.captured.tables.ddl", "true");
+        dbzProperties.setProperty("schema.history.internal.store.only.captured.tables.ddl", "true");
         dbzProperties.setProperty("include.schema.changes", "true");
         OracleSourceConfigFactory configFactory = new OracleSourceConfigFactory();
         configFactory.username(CONNECTOR_USER);
@@ -1358,7 +1358,7 @@ public class OraclePipelineITCase extends OracleSourceTestBase {
         dbzProperties.setProperty("database.connection.adapter", "logminer");
         dbzProperties.setProperty("log.mining.strategy", "online_catalog");
         dbzProperties.setProperty("snapshot.locking.mode", "none");
-        dbzProperties.setProperty("database.history.store.only.captured.tables.ddl", "true");
+        dbzProperties.setProperty("schema.history.internal.store.only.captured.tables.ddl", "true");
         dbzProperties.setProperty("include.schema.changes", "true");
 
         configFactory.username(CONNECTOR_USER);

@@ -55,8 +55,7 @@ import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.Collector;
 import org.apache.flink.util.Preconditions;
 
-import io.debezium.connector.mysql.MySqlConnection;
-import io.debezium.connector.mysql.MySqlPartition;
+import io.debezium.connector.mysql.jdbc.MySqlConnection;
 import io.debezium.document.Array;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.TableId;
@@ -134,10 +133,7 @@ class MySqlSourceReaderTest extends MySqlSourceTestBase {
         try (MySqlConnection jdbc = DebeziumUtils.createMySqlConnection(sourceConfig)) {
             Map<TableId, TableChanges.TableChange> tableSchemas =
                     TableDiscoveryUtils.discoverSchemaForCapturedTables(
-                            new MySqlPartition(
-                                    sourceConfig.getMySqlConnectorConfig().getLogicalName()),
-                            sourceConfig,
-                            jdbc);
+                            DebeziumUtils.createMySqlPartition(sourceConfig), sourceConfig, jdbc);
             TableId tableId0 = new TableId(customerDatabase.getDatabaseName(), null, "customers");
             TableId tableId1 =
                     new TableId(customerDatabase.getDatabaseName(), null, "prefix_customers");
@@ -229,10 +225,7 @@ class MySqlSourceReaderTest extends MySqlSourceTestBase {
         try (MySqlConnection jdbc = DebeziumUtils.createMySqlConnection(sourceConfig)) {
             Map<TableId, TableChanges.TableChange> tableSchemas =
                     TableDiscoveryUtils.discoverSchemaForCapturedTables(
-                            new MySqlPartition(
-                                    sourceConfig.getMySqlConnectorConfig().getLogicalName()),
-                            sourceConfig,
-                            jdbc);
+                            DebeziumUtils.createMySqlPartition(sourceConfig), sourceConfig, jdbc);
             TableId tableId = new TableId(customerDatabase.getDatabaseName(), null, "customers");
             RowType splitType =
                     RowType.of(
@@ -329,10 +322,7 @@ class MySqlSourceReaderTest extends MySqlSourceTestBase {
         try (MySqlConnection jdbc = DebeziumUtils.createMySqlConnection(sourceConfig)) {
             Map<TableId, TableChanges.TableChange> tableSchemas =
                     TableDiscoveryUtils.discoverSchemaForCapturedTables(
-                            new MySqlPartition(
-                                    sourceConfig.getMySqlConnectorConfig().getLogicalName()),
-                            sourceConfig,
-                            jdbc);
+                            DebeziumUtils.createMySqlPartition(sourceConfig), sourceConfig, jdbc);
             binlogSplit =
                     MySqlBinlogSplit.fillTableSchemas(
                             createBinlogSplit(sourceConfig).asBinlogSplit(), tableSchemas);

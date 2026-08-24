@@ -32,11 +32,9 @@ import org.apache.flink.util.Collector;
 import io.debezium.config.Configuration;
 import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.heartbeat.Heartbeat;
-import io.debezium.heartbeat.HeartbeatFactory;
+import io.debezium.heartbeat.HeartbeatImpl;
 import io.debezium.jdbc.JdbcConfiguration;
-import io.debezium.relational.TableId;
-import io.debezium.schema.TopicSelector;
-import io.debezium.util.SchemaNameAdjuster;
+import io.debezium.schema.SchemaNameAdjuster;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
 import org.apache.kafka.connect.data.Struct;
@@ -49,8 +47,7 @@ import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
-import static io.debezium.config.CommonConnectorConfig.TRANSACTION_TOPIC;
-import static io.debezium.connector.mysql.MySqlConnectorConfig.SERVER_NAME;
+import static io.debezium.config.CommonConnectorConfig.TOPIC_PREFIX;
 
 /** Unit test for {@link org.apache.flink.cdc.connectors.mysql.source.reader.MySqlRecordEmitter}. */
 class MySqlRecordEmitterTest {
@@ -60,18 +57,24 @@ class MySqlRecordEmitterTest {
         Configuration dezConf =
                 JdbcConfiguration.create()
                         .with(Heartbeat.HEARTBEAT_INTERVAL, 100)
-                        .with(TRANSACTION_TOPIC, "fake-topic")
-                        .with(SERVER_NAME, "mysql_binlog_source")
+                        .with(TOPIC_PREFIX, "mysql_binlog_source")
                         .build();
 
         MySqlConnectorConfig mySqlConfig = new MySqlConnectorConfig(dezConf);
-        HeartbeatFactory<TableId> heartbeatFactory =
-                new HeartbeatFactory<>(
-                        new MySqlConnectorConfig(dezConf),
-                        TopicSelector.defaultSelector(
-                                mySqlConfig, (id, prefix, delimiter) -> "fake-topic"),
+        // Debezium 2.x replaced TopicSelector with TopicNamingStrategy. HeartbeatFactory is
+        // deliberately not used here: at 2.7 RelationalDatabaseConnectorConfig
+        // #getHeartbeatActionQuery returns a non-null (empty) string when heartbeat.action.query
+        // is unset, so createHeartbeat() takes the DatabaseHeartbeatImpl branch and dereferences
+        // the HeartbeatConnectionProvider that the three-argument factory leaves null. This test
+        // only wants a topic heartbeat, which is exactly what HeartbeatImpl is.
+        Heartbeat heartbeat =
+                new HeartbeatImpl(
+                        mySqlConfig.getHeartbeatInterval(),
+                        mySqlConfig
+                                .getTopicNamingStrategy(MySqlConnectorConfig.TOPIC_NAMING_STRATEGY)
+                                .heartbeatTopic(),
+                        mySqlConfig.getLogicalName(),
                         SchemaNameAdjuster.create());
-        Heartbeat heartbeat = heartbeatFactory.createHeartbeat();
         BinlogOffset fakeOffset = BinlogOffset.ofBinlogFilePosition("fake-file", 15213L);
         MySqlRecordEmitter<Void> recordEmitter = createRecordEmitter();
         MySqlBinlogSplitState splitState = createBinlogSplitState();

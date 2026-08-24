@@ -21,25 +21,24 @@ import io.debezium.connector.oracle.OracleConnection;
 import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.relational.Column;
 import io.debezium.relational.Table;
-import io.debezium.relational.TableId;
-import io.debezium.schema.DatabaseSchema;
 
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Types;
-import java.util.function.Supplier;
 
 /** Used to create {@link OracleConnection} specified to Oracle. */
 public class OracleSourceConnection extends OracleConnection {
 
-    public OracleSourceConnection(
-            JdbcConfiguration config, Supplier<ClassLoader> classLoaderSupplier) {
-        super(config, classLoaderSupplier);
+    public OracleSourceConnection(JdbcConfiguration config) {
+        // Debezium 2.7 dropped the (JdbcConfiguration, Supplier<ClassLoader>) constructor the
+        // pre-migration code used; the driver class loader is now resolved internally. The
+        // single-argument constructor delegates to (config, showVersion = true), which is what
+        // the removed two-argument constructor also did at 1.9.8.
+        super(config);
     }
 
     @Override
-    public <T extends DatabaseSchema<TableId>> Object getColumnValue(
-            ResultSet rs, int columnIndex, Column column, Table table, T schema)
+    public Object getColumnValue(ResultSet rs, int columnIndex, Column column, Table table)
             throws SQLException {
         try {
             if (rs.getObject(columnIndex) == null) {
@@ -54,7 +53,7 @@ public class OracleSourceConnection extends OracleConnection {
                     return rs.getObject(columnIndex);
             }
         } catch (SQLException e) {
-            return super.getColumnValue(rs, columnIndex, column, table, schema);
+            return super.getColumnValue(rs, columnIndex, column, table);
         }
     }
 }

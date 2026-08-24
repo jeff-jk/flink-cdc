@@ -250,7 +250,7 @@ for more detailed information.</td>
       <td>String</td>
       <td>Pass-through Debezium's properties to Debezium Embedded Engine which is used to capture data changes from 
 Db2 server.
-          For example: <code>'debezium.snapshot.mode' = 'never'</code>.
+          For example: <code>'debezium.snapshot.mode' = 'no_data'</code>.
           See more about the <a href="https://debezium.io/documentation/reference/1.9/connectors/db2.html#db2-connector-properties">Debezium's Db2 Connector properties</a></td> 
     </tr>
     <tr>

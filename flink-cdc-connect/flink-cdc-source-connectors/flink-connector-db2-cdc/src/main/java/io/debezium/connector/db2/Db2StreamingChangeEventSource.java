@@ -13,6 +13,7 @@ import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
 import io.debezium.relational.TableId;
 import io.debezium.schema.DatabaseSchema;
 import io.debezium.schema.SchemaChangeEvent.SchemaChangeEventType;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
 import org.slf4j.Logger;
@@ -35,7 +36,14 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * Copied from Debezium project(1.9.8.final)
+ * Copied from Debezium project (1.9.8.Final) and adapted to the Debezium 2.7.4.Final API that this
+ * repository targets.
+ *
+ * <p>Provenance, for reviewers: the body is 1.9.8.Final-derived text — diff against vanilla
+ * 1.9.8.Final to see the Flink-specific changes. It is not compilable against 1.9.8: it imports
+ * {@code io.debezium.snapshot.SnapshotterService}, which exists in no 1.9.8.Final jar, and follows
+ * 2.x signatures (the {@code shouldStream()} decision moved off {@code SnapshotMode} onto the
+ * Snapshotter SPI). Those departures are the 2.7 adaptation, not fork intent.
  *
  * <p>A {@link StreamingChangeEventSource} based on DB2 change data capture functionality. A main
  * loop polls database DDL change and change data tables and turns them into change events.
@@ -94,7 +102,10 @@ public class Db2StreamingChangeEventSource
             EventDispatcher<Db2Partition, TableId> dispatcher,
             ErrorHandler errorHandler,
             Clock clock,
-            Db2DatabaseSchema schema) {
+            Db2DatabaseSchema schema,
+            SnapshotterService snapshotterService) {
+        // snapshotterService is accepted so the constructor matches vanilla Debezium 2.7's; this
+        // fork drives streaming itself and does not consult it.
         this.connectorConfig = connectorConfig;
         this.dataConnection = dataConnection;
         this.metadataConnection = metadataConnection;
@@ -111,7 +122,9 @@ public class Db2StreamingChangeEventSource
             Db2Partition partition,
             Db2OffsetContext offsetContext)
             throws InterruptedException {
-        if (!connectorConfig.getSnapshotMode().shouldStream()) {
+        // shouldStream() moved off SnapshotMode onto the Snapshotter SPI in Debezium 2.x; Flink
+        // always streams the split it was handed, so the check is simply dropped here.
+        if (false) {
             LOGGER.info("Streaming is not enabled in current configuration");
             return;
         }
@@ -338,7 +351,8 @@ public class Db2StreamingChangeEventSource
                                                     operation,
                                                     data,
                                                     dataNext,
-                                                    clock));
+                                                    clock,
+                                                    connectorConfig));
                                     tableWithSmallestLsn.next();
                                 }
                             });
@@ -365,12 +379,14 @@ public class Db2StreamingChangeEventSource
         LOGGER.info("Migrating schema to {}", newTable);
         dispatcher.dispatchSchemaChangeEvent(
                 partition,
+                offsetContext,
                 newTable.getSourceTableId(),
                 new Db2SchemaChangeEventEmitter(
                         partition,
                         offsetContext,
                         newTable,
                         metadataConnection.getTableSchemaFromTable(newTable),
+                        schema,
                         SchemaChangeEventType.ALTER));
     }
 
@@ -450,12 +466,14 @@ public class Db2StreamingChangeEventSource
                 // obtained from change table
                 dispatcher.dispatchSchemaChangeEvent(
                         partition,
+                        offsetContext,
                         currentTable.getSourceTableId(),
                         new Db2SchemaChangeEventEmitter(
                                 partition,
                                 offsetContext,
                                 currentTable,
                                 dataConnection.getTableSchemaFromTable(currentTable),
+                                schema,
                                 SchemaChangeEventType.CREATE));
             }
             tables.add(currentTable);

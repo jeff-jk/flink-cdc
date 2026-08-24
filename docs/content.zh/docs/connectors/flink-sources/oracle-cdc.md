@@ -407,7 +407,7 @@ Connector Options
       <td style="word-wrap: break-word;">(none)</td>
       <td>String</td>
       <td>Pass-through Debezium's properties to Debezium Embedded Engine which is used to capture data changes from Oracle server.
-          For example: <code>'debezium.snapshot.mode' = 'never'</code>.
+          For example: <code>'debezium.snapshot.mode' = 'no_data'</code>.
           See more about the <a href="https://debezium.io/documentation/reference/1.9/connectors/oracle.html#oracle-connector-properties">Debezium's Oracle Connector properties</a></td> 
     </tr>
     <tr>

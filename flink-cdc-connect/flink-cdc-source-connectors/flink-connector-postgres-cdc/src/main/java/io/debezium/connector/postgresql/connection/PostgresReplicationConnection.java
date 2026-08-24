@@ -7,10 +7,13 @@
 package io.debezium.connector.postgresql.connection;
 
 import io.debezium.DebeziumException;
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.PostgresSchema;
+import io.debezium.connector.postgresql.ReplicaIdentityMapper;
 import io.debezium.connector.postgresql.TypeRegistry;
 import io.debezium.connector.postgresql.spi.SlotCreationResult;
+import io.debezium.data.Envelope;
 import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.jdbc.JdbcConnectionException;
@@ -21,21 +24,26 @@ import io.debezium.util.Metronome;
 import org.apache.kafka.connect.errors.ConnectException;
 import org.postgresql.core.BaseConnection;
 import org.postgresql.core.ServerVersion;
+import org.postgresql.replication.LogSequenceNumber;
 import org.postgresql.replication.PGReplicationStream;
 import org.postgresql.replication.fluent.logical.ChainedLogicalStreamBuilder;
 import org.postgresql.util.PSQLException;
+import org.postgresql.util.PSQLState;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.nio.ByteBuffer;
 import java.sql.Connection;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.SQLWarning;
 import java.sql.Statement;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -49,17 +57,20 @@ import java.util.stream.Collectors;
 import static java.lang.Math.toIntExact;
 
 /**
- * Copied from Debezium 1.9.8.Final
+ * Implementation of a {@link ReplicationConnection} for Postgresql. Note that replication
+ * connections in PG cannot execute regular statements but only a limited number of
+ * replication-related commands.
  *
- * <p>The {@link ReplicationConnection} created from {@code createReplicationStream} will hang when
- * the wal logs only contain the keepAliveMessage. Support to set an ending Lsn to stop hanging.
- *
- * <p>Line 83, 711~713 : add endingPos and its setter.
- *
- * <p>Line 571~576, 595~600: ReplicationStream from {@code createReplicationStream} will stop when
- * endingPos reached.
+ * @author Horia Chiorean (hchiorea@redhat.com)
  */
 public class PostgresReplicationConnection extends JdbcConnection implements ReplicationConnection {
+
+    private static final String SQL_STATE_INSUFFICIENT_PRIVILEGE = "42501";
+
+    private static final String SQL_LOCK_NOT_AVAILABLE = "55P03";
+
+    private static final String PUBLICATION_QUERY_FAILURE_MESSAGE =
+            "Creation of publication failed: query to create/update publication timed out, please make sure that there are no maintenance activities going on the database end.";
 
     private static Logger LOGGER = LoggerFactory.getLogger(PostgresReplicationConnection.class);
 
@@ -69,6 +80,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
     private final PostgresConnectorConfig.AutoCreateMode publicationAutocreateMode;
     private final PostgresConnectorConfig.LogicalDecoder plugin;
     private final boolean dropSlotOnClose;
+    private final boolean createFailOverSlot;
     private final PostgresConnectorConfig connectorConfig;
     private final Duration statusUpdateInterval;
     private final MessageDecoder messageDecoder;
@@ -80,7 +92,10 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
     private SlotCreationResult slotCreationInfo;
     private boolean hasInitedSlot;
 
+    /** Copied from Flink CDC: bounded ending LSN for chunk backfill; null means unbounded. */
     private Lsn endingPos;
+
+    private final Optional<ReplicaIdentityMapper> replicaIdentityMapper;
 
     /**
      * Creates a new replication connection with the given params.
@@ -96,14 +111,13 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
      *     null
      * @param dropSlotOnClose whether the replication slot should be dropped once the connection is
      *     closed
+     * @param createFailOverSlot whether to create a failover slot (on a PG 17+ primary node)
      * @param statusUpdateInterval the interval at which the replication connection should
      *     periodically send status
-     * @param doSnapshot whether the connector is doing snapshot
      * @param jdbcConnection general PostgreSQL JDBC connection
      * @param typeRegistry registry with PostgreSQL types
      * @param streamParams additional parameters to pass to the replication stream
      * @param schema the schema; must not be null
-     *     <p>updates to the server
      */
     private PostgresReplicationConnection(
             PostgresConnectorConfig config,
@@ -113,19 +127,13 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
             PostgresConnectorConfig.AutoCreateMode publicationAutocreateMode,
             PostgresConnectorConfig.LogicalDecoder plugin,
             boolean dropSlotOnClose,
-            boolean doSnapshot,
+            boolean createFailOverSlot,
             Duration statusUpdateInterval,
             PostgresConnection jdbcConnection,
             TypeRegistry typeRegistry,
             Properties streamParams,
             PostgresSchema schema) {
-        super(
-                addDefaultSettings(config.getJdbcConfig()),
-                PostgresConnection.FACTORY,
-                null,
-                null,
-                "\"",
-                "\"");
+        super(addDefaultSettings(config.getJdbcConfig()), PostgresConnection.FACTORY, "\"", "\"");
 
         this.connectorConfig = config;
         this.slotName = slotName;
@@ -134,6 +142,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         this.publicationAutocreateMode = publicationAutocreateMode;
         this.plugin = plugin;
         this.dropSlotOnClose = dropSlotOnClose;
+        this.createFailOverSlot = createFailOverSlot;
         this.statusUpdateInterval = statusUpdateInterval;
         this.messageDecoder =
                 plugin.messageDecoder(new MessageDecoderContext(config, schema), jdbcConnection);
@@ -142,6 +151,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         this.streamParams = streamParams;
         this.slotCreationInfo = null;
         this.hasInitedSlot = false;
+        this.replicaIdentityMapper = config.replicaIdentityMapper();
     }
 
     private static JdbcConfiguration addDefaultSettings(JdbcConfiguration configuration) {
@@ -166,26 +176,87 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         }
     }
 
+    /**
+     * Captures the current statement_timeout value from the database.
+     *
+     * @param stmt the Statement to use for querying
+     * @return the current statement_timeout value as an Optional<String>, empty if unable to
+     *     capture
+     */
+    private Optional<String> captureCurrentStatementTimeout(Statement stmt) {
+        try (ResultSet timeoutRs = stmt.executeQuery("SHOW statement_timeout;")) {
+            if (timeoutRs.next()) {
+                String timeout = timeoutRs.getString(1);
+                LOGGER.debug("Captured original statement_timeout: {}", timeout);
+                return Optional.of(timeout);
+            }
+        } catch (SQLException ex) {
+            LOGGER.warn("Failed to capture current statement_timeout", ex);
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Resets the statement_timeout to the specified value.
+     *
+     * @param stmt the Statement to use for execution
+     * @param originalTimeout the timeout value to restore
+     */
+    private void resetStatementTimeout(Statement stmt, Optional<String> originalTimeout) {
+        if (originalTimeout.isPresent()) {
+            try {
+                stmt.execute("SET statement_timeout = '" + originalTimeout.get() + "';");
+                LOGGER.debug("Reset statement_timeout to: {}", originalTimeout.get());
+            } catch (SQLException ex) {
+                LOGGER.warn(
+                        "Failed to reset statement_timeout to original value: {}",
+                        originalTimeout.get(),
+                        ex);
+            }
+        }
+    }
+
+    /**
+     * Executes a publication statement. Debezium 2.7 has no {@code create.slot.command.timeout}
+     * config, so unlike 3.x this does not wrap the statement in a temporary statement_timeout; the
+     * server's own statement_timeout applies. {@link #captureCurrentStatementTimeout(Statement)}
+     * and {@link #resetStatementTimeout(Statement, Optional)} are kept because the surrounding
+     * error handling still reports on a cancelled query.
+     *
+     * @param stmt the Statement to use for execution
+     * @param statementToExecute the SQL statement to execute
+     * @throws SQLException if the execution fails
+     */
+    private void executeWithTimeout(Statement stmt, String statementToExecute) throws SQLException {
+        Optional<String> originalTimeout = captureCurrentStatementTimeout(stmt);
+        try {
+            stmt.execute(statementToExecute);
+        } finally {
+            resetStatementTimeout(stmt, originalTimeout);
+        }
+    }
+
     protected void initPublication() {
-        String createPublicationStmt;
-        String tableFilterString = null;
         if (PostgresConnectorConfig.LogicalDecoder.PGOUTPUT.equals(plugin)) {
             LOGGER.info("Initializing PgOutput logical decoder publication");
             try {
+                if (isConnected() && !isValid()) {
+                    reconnect();
+                }
                 // Unless the autocommit is disabled the SELECT publication query will stay running
                 Connection conn = pgConnection();
                 conn.setAutoCommit(false);
 
                 String selectPublication =
                         String.format(
-                                "SELECT COUNT(1) FROM pg_publication WHERE pubname = '%s'",
+                                "SELECT puballtables FROM pg_publication WHERE pubname = '%s'",
                                 publicationName);
-                try (Statement stmt = conn.createStatement();
-                        ResultSet rs = stmt.executeQuery(selectPublication)) {
-                    if (rs.next()) {
-                        Long count = rs.getLong(1);
-                        // Close eagerly as the transaction might stay running
-                        if (count == 0L) {
+                try (Statement stmt = conn.createStatement()) {
+                    boolean isOnlyRead = isReadOnlyDb();
+                    try (ResultSet rs = stmt.executeQuery(selectPublication)) {
+                        final boolean publicationExists = rs.next();
+                        if (!publicationExists) {
+                            // Close eagerly as the transaction might stay running
                             LOGGER.info(
                                     "Creating new publication '{}' for plugin '{}'",
                                     publicationName,
@@ -195,26 +266,67 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                                     throw new ConnectException(
                                             "Publication autocreation is disabled, please create one and restart the connector.");
                                 case ALL_TABLES:
-                                    createPublicationStmt =
+                                    String createPublicationStmt =
                                             String.format(
-                                                    "CREATE PUBLICATION %s FOR ALL TABLES;",
-                                                    publicationName);
+                                                    "CREATE PUBLICATION %s FOR ALL TABLES%s;",
+                                                    publicationName, buildWithClause());
                                     LOGGER.info(
                                             "Creating Publication with statement '{}'",
                                             createPublicationStmt);
                                     // Publication doesn't exist, create it.
-                                    stmt.execute(createPublicationStmt);
+                                    if (!isOnlyRead) {
+                                        try {
+                                            executeWithTimeout(stmt, createPublicationStmt);
+                                        } catch (SQLException ex) {
+                                            if (PSQLState.QUERY_CANCELED
+                                                            .getState()
+                                                            .equals(ex.getSQLState())
+                                                    || SQL_LOCK_NOT_AVAILABLE.equals(
+                                                            ex.getSQLState())) {
+                                                throw new DebeziumException(
+                                                        PUBLICATION_QUERY_FAILURE_MESSAGE, ex);
+                                            } else {
+                                                throw ex;
+                                            }
+                                        }
+                                    } else {
+                                        LOGGER.info(
+                                                "The Postgres server in stand by mode, skip create statement execution");
+                                    }
                                     break;
                                 case FILTERED:
-                                    createOrUpdatePublicationModeFilterted(
-                                            tableFilterString, stmt, false);
+                                    if (isOnlyRead) {
+                                        validatePublications(stmt);
+                                    } else {
+                                        createOrUpdatePublicationModeFiltered(stmt, false);
+                                    }
                                     break;
                             }
                         } else {
                             switch (publicationAutocreateMode) {
                                 case FILTERED:
-                                    createOrUpdatePublicationModeFilterted(
-                                            tableFilterString, stmt, true);
+                                    // Checking that publication can be altered
+                                    boolean allTables = rs.getBoolean(1);
+                                    if (allTables) {
+                                        throw new DebeziumException(
+                                                String.format(
+                                                        "A logical publication for all tables named '%s' for plugin '%s' and database '%s' "
+                                                                + "is already active on the server and can not be altered. "
+                                                                + "If you need to exclude some tables or include only specific subset, "
+                                                                + "please recreate the publication with necessary configuration "
+                                                                + "or let plugin recreate it by dropping existing publication. "
+                                                                + "Otherwise please change the 'publication.autocreate.mode' property to 'all_tables'.",
+                                                        publicationName, plugin, database()));
+                                    } else {
+                                        if (isOnlyRead) {
+                                            validatePublications(stmt);
+                                        } else {
+                                            // Only update publication if tables have changed
+                                            if (isPublicationUpdateRequired(stmt)) {
+                                                createOrUpdatePublicationModeFiltered(stmt, true);
+                                            }
+                                        }
+                                    }
                                     break;
                                 default:
                                     LOGGER.trace(
@@ -226,17 +338,206 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                             }
                         }
                     }
+                    conn.commit();
+                    conn.setAutoCommit(true);
+                } catch (SQLException e) {
+                    throw new JdbcConnectionException(e);
                 }
-                conn.commit();
-                conn.setAutoCommit(true);
             } catch (SQLException e) {
                 throw new JdbcConnectionException(e);
             }
         }
     }
 
-    private void createOrUpdatePublicationModeFilterted(
-            String tableFilterString, Statement stmt, boolean isUpdate) {
+    /**
+     * Determines whether the PostgreSQL database is in standby mode (read-only).
+     *
+     * <p>This method queries the `pg_is_in_recovery()` function to check if the database is in
+     * recovery mode. Recovery mode typically occurs when the server is operating as a standby
+     * (replica) in a replication setup or during crash recovery.
+     *
+     * @return {@code true} if the database is in standby mode (read-only), {@code false} otherwise.
+     * @throws SQLException if an error occurs while querying the database.
+     */
+    private boolean isReadOnlyDb() throws SQLException {
+        AtomicBoolean isReadOnly = new AtomicBoolean();
+        query(
+                "select pg_is_in_recovery()",
+                rs -> {
+                    if (rs.next()) {
+                        isReadOnly.set(rs.getBoolean(1));
+                    }
+                });
+        return isReadOnly.get();
+    }
+
+    /**
+     * Gets the list of tables currently configured in the publication.
+     *
+     * @param stmt the statement to use for the query
+     * @return Optional containing Set of TableId objects representing tables in the publication,
+     *     empty if unable to query
+     */
+    private Optional<Set<TableId>> getCurrentPublicationTables(Statement stmt) {
+        String getPublicationTablesQuery =
+                String.format(
+                        "SELECT schemaname, tablename FROM pg_publication_tables WHERE pubname = '%s'",
+                        publicationName);
+
+        Set<TableId> publicationTables = new HashSet<>();
+        try (PreparedStatement prepStmt =
+                stmt.getConnection().prepareStatement(getPublicationTablesQuery)) {
+            try (ResultSet rs = prepStmt.executeQuery()) {
+                while (rs.next()) {
+                    String schemaName = rs.getString("schemaname");
+                    String tableName = rs.getString("tablename");
+                    TableId tableId =
+                            jdbcConnection.createTableId(
+                                    connectorConfig.databaseName(), schemaName, tableName);
+                    publicationTables.add(tableId);
+                }
+            }
+        } catch (SQLException e) {
+            LOGGER.warn(
+                    "Unable to query pg_publication_tables for publication '{}'. This may be due to insufficient privileges. "
+                            + "Publication will be updated to ensure synchronization. Error: {}",
+                    publicationName,
+                    e.getMessage());
+            return Optional.empty();
+        }
+        return Optional.of(publicationTables);
+    }
+
+    /**
+     * Checks if the current publication tables match the desired captured tables.
+     *
+     * @param stmt the statement to use for database queries
+     * @return true if the publication needs to be updated, false otherwise
+     * @throws SQLException if database queries fail
+     */
+    public boolean isPublicationUpdateRequired(Statement stmt) throws SQLException {
+        Optional<Set<TableId>> currentPublicationTables = getCurrentPublicationTables(stmt);
+
+        // If we couldn't query the current publication tables (e.g., due to insufficient
+        // privileges),
+        // we should update the publication to ensure synchronization
+        if (currentPublicationTables.isEmpty()) {
+            LOGGER.info(
+                    "Unable to determine current publication tables for '{}', will update publication to ensure synchronization",
+                    publicationName);
+            return true;
+        }
+
+        Set<TableId> desiredTables;
+        try {
+            desiredTables = determineCapturedTables();
+        } catch (Exception e) {
+            throw new SQLException("Failed to determine captured tables", e);
+        }
+
+        if (desiredTables.isEmpty()) {
+            LOGGER.warn("No table filters found for filtered publication {}", publicationName);
+            return false;
+        }
+
+        Set<TableId> currentTables = currentPublicationTables.get();
+        if (currentTables.equals(desiredTables)) {
+            LOGGER.info(
+                    "Publication '{}' is already up to date with desired tables", publicationName);
+            return false;
+        }
+
+        Set<TableId> toAdd = new HashSet<>(desiredTables);
+        toAdd.removeAll(currentTables);
+        Set<TableId> toRemove = new HashSet<>(currentTables);
+        toRemove.removeAll(desiredTables);
+
+        LOGGER.info(
+                "Publication '{}' has to be updated. Tables to add: {}, Tables to remove: {}",
+                publicationName,
+                toAdd,
+                toRemove);
+        return true;
+    }
+
+    private void validatePublications(Statement stmt) throws SQLException {
+        String validatePublication =
+                "SELECT schemaname, tablename FROM pg_catalog.pg_publication_tables WHERE pubname=? ";
+        Set<TableId> tablesToCapture = null;
+        try {
+            tablesToCapture = determineCapturedTables();
+            if (tablesToCapture.isEmpty()) {
+                throw new SQLException(
+                        String.format(
+                                "No table filters found for filtered publication %s",
+                                publicationName));
+            }
+        } catch (Exception e) {
+            throw new SQLException("Failed to determine captured tables", e);
+        }
+
+        final Set<String> tableNames =
+                tablesToCapture.stream()
+                        .map(entity -> entity.schema() + "." + entity.table())
+                        .collect(Collectors.toSet());
+        final Set<String> dbTableNamesHashSet = new HashSet<>();
+        try (PreparedStatement prepStmt =
+                stmt.getConnection().prepareStatement(validatePublication)) {
+            prepStmt.setString(1, publicationName);
+            ResultSet rs = prepStmt.executeQuery();
+            while (rs.next()) {
+                final var tableName = String.format("%s.%s", rs.getString(1), rs.getString(2));
+                dbTableNamesHashSet.add(tableName);
+            }
+        }
+
+        if (dbTableNamesHashSet.equals(tableNames)) {
+            throw new SQLException("Database replication is not up to date");
+        }
+    }
+
+    private String buildPublishOptionValue() {
+        if (!connectorConfig.getConfig().hasKey(CommonConnectorConfig.SKIPPED_OPERATIONS)) {
+            return null;
+        }
+        Set<Envelope.Operation> skipped = connectorConfig.getSkippedOperations();
+        if (skipped.isEmpty()) {
+            return null;
+        }
+        List<String> ops = new ArrayList<>();
+        if (!skipped.contains(Envelope.Operation.CREATE)) {
+            ops.add("insert");
+        }
+        if (!skipped.contains(Envelope.Operation.UPDATE)) {
+            ops.add("update");
+        }
+        if (!skipped.contains(Envelope.Operation.DELETE)) {
+            ops.add("delete");
+        }
+        if (!skipped.contains(Envelope.Operation.TRUNCATE)) {
+            ops.add("truncate");
+        }
+        return String.join(",", ops);
+    }
+
+    private String buildWithClause() {
+        // Debezium 2.7 has no publication.via.partition.root config, so the only WITH option
+        // reachable here is the publish operation list derived from skipped.operations.
+        List<String> options = new ArrayList<>();
+        String publishValue = buildPublishOptionValue();
+        if (publishValue != null) {
+            options.add(String.format("publish = '%s'", publishValue));
+        }
+        return options.isEmpty() ? "" : " WITH (" + String.join(", ", options) + ")";
+    }
+
+    private String buildAlterPublishClause() {
+        String publishValue = buildPublishOptionValue();
+        return publishValue != null ? String.format(" WITH (publish = '%s')", publishValue) : "";
+    }
+
+    private void createOrUpdatePublicationModeFiltered(Statement stmt, boolean isUpdate) {
+        String tableFilterString = null;
         String createOrUpdatePublicationStmt;
         try {
             Set<TableId> tablesToCapture = determineCapturedTables();
@@ -250,26 +551,106 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                                 "No table filters found for filtered publication %s",
                                 publicationName));
             }
-            createOrUpdatePublicationStmt =
-                    isUpdate
-                            ? String.format(
-                                    "ALTER PUBLICATION %s SET TABLE %s;",
-                                    publicationName, tableFilterString)
-                            : String.format(
-                                    "CREATE PUBLICATION %s FOR TABLE %s;",
-                                    publicationName, tableFilterString);
+            if (isUpdate) {
+                createOrUpdatePublicationStmt =
+                        String.format(
+                                "ALTER PUBLICATION %s SET TABLE %s%s;",
+                                publicationName, tableFilterString, buildAlterPublishClause());
+            } else {
+                createOrUpdatePublicationStmt =
+                        String.format(
+                                "CREATE PUBLICATION %s FOR TABLE %s%s;",
+                                publicationName, tableFilterString, buildWithClause());
+            }
             LOGGER.info(
                     isUpdate
                             ? "Updating Publication with statement '{}'"
                             : "Creating Publication with statement '{}'",
                     createOrUpdatePublicationStmt);
-            stmt.execute(createOrUpdatePublicationStmt);
+            try {
+                executeWithTimeout(stmt, createOrUpdatePublicationStmt);
+            } catch (SQLException ex) {
+                if (PSQLState.QUERY_CANCELED.getState().equals(ex.getSQLState())
+                        || SQL_LOCK_NOT_AVAILABLE.equals(ex.getSQLState())) {
+                    throw new DebeziumException(PUBLICATION_QUERY_FAILURE_MESSAGE, ex);
+                } else {
+                    throw ex;
+                }
+            }
         } catch (Exception e) {
             throw new ConnectException(
                     String.format(
                             "Unable to %s filtered publication %s for %s",
                             isUpdate ? "update" : "create", publicationName, tableFilterString),
                     e);
+        }
+    }
+
+    /**
+     * Check all tables captured by the connector, contained in {@link Set<TableId>} from {@link
+     * PostgresReplicationConnection#determineCapturedTables()}. Updating Replica Identity in
+     * PostgreSQL database based on {@link PostgresConnectorConfig#REPLICA_IDENTITY_AUTOSET_VALUES}
+     * configuration parameter for each {@link TableId}
+     *
+     * @throws Exception
+     */
+    private void initReplicaIdentity() {
+
+        if (this.replicaIdentityMapper.isPresent()) {
+            LOGGER.info("Updating Replica Identity");
+            Set<TableId> tablesCaptured;
+            try {
+                tablesCaptured = determineCapturedTables();
+            } catch (Exception e) {
+                throw new DebeziumException("Unable to get Captured tables", e);
+            }
+            tablesCaptured.forEach(
+                    tableId -> {
+                        try {
+                            Optional<ReplicaIdentityInfo> newReplicaIdentity =
+                                    this.replicaIdentityMapper.get().findReplicaIdentity(tableId);
+
+                            if (newReplicaIdentity.isPresent()) {
+                                ReplicaIdentityInfo currentReplicaIdentity = null;
+                                try {
+                                    currentReplicaIdentity =
+                                            jdbcConnection.readReplicaIdentityInfo(tableId);
+                                    if (currentReplicaIdentity.getReplicaIdentity()
+                                            == ReplicaIdentityInfo.ReplicaIdentity.INDEX) {
+                                        currentReplicaIdentity.setIndexName(
+                                                jdbcConnection.readIndexOfReplicaIdentity(tableId));
+                                    }
+                                } catch (SQLException e) {
+                                    LOGGER.error(
+                                            "Cannot determine REPLICA IDENTITY information for table {}",
+                                            tableId);
+                                }
+                                if (currentReplicaIdentity != null
+                                        && !currentReplicaIdentity
+                                                .toString()
+                                                .equals(newReplicaIdentity.get().toString())) {
+                                    jdbcConnection.setReplicaIdentityForTable(
+                                            tableId, newReplicaIdentity.get());
+                                    LOGGER.info(
+                                            "Replica identity set to {} for table '{}'",
+                                            newReplicaIdentity.get(),
+                                            tableId);
+                                } else {
+                                    LOGGER.info(
+                                            "Replica identity for table '{}' is already {}",
+                                            tableId,
+                                            currentReplicaIdentity);
+                                }
+                            } else {
+                                LOGGER.debug(
+                                        "Replica identity for table '{}' will not be updated because Replica Identity is not defined on REPLICA_IDENTITY_AUTOSET_VALUES property",
+                                        tableId);
+                            }
+                        } catch (Exception e) {
+                            LOGGER.error(
+                                    "Unable to update Replica Identity for table {}", tableId, e);
+                        }
+                    });
         }
     }
 
@@ -354,12 +735,37 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
     }
 
     /**
+     * Debezium 2.7 has no slot.failover config and its ReplicationConnection.Builder has no
+     * createFailOverSlot(boolean), so failover slots are never requested on this target.
+     */
+    private boolean useFailOverSlot() throws SQLException {
+        if (!createFailOverSlot) {
+            return false;
+        }
+
+        if (!pgConnection().haveMinimumServerVersion(ServerVersion.from("17"))) {
+            LOGGER.debug(
+                    "Can't create a failover slot on Postgres before version 17. Continuing to create a non-failover slot");
+            return false;
+        }
+
+        boolean isPrimary = !isReadOnlyDb();
+
+        if (!isPrimary) {
+            LOGGER.debug(
+                    "Can't create a failover on a replica server. Continuing to create a non-failover slot");
+        }
+
+        return isPrimary;
+    }
+
+    /**
      * creating a replication connection and starting to stream involves a few steps: 1. we create
      * the connection and ensure that a. the slot exists b. the slot isn't currently being used 2.
      * we query to get our potential start position in the slot (lsn) 3. we try and start streaming,
-     * depending on our options (such as in wal2json) this may fail, which can result in the
-     * connection being killed and we need to start the process over if we are using a temporary
-     * slot 4. actually start the streamer
+     * depending on our options this may fail, which can result in the connection being killed and
+     * we need to start the process over if we are using a temporary slot 4. actually start the
+     * streamer
      *
      * <p>This method takes care of all of these and this method queries for a default starting
      * position If you know where you are starting from you should call {@link #startStreaming(Lsn,
@@ -381,7 +787,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         initConnection();
 
         connect();
-        if (offset == null || !offset.isValid()) {
+        if (shouldIgnoreExistingOffsetPosition(offset)) {
             offset = defaultStartingPos;
         }
         Lsn lsn = offset;
@@ -392,8 +798,13 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         final int maxRetries = connectorConfig.maxRetries();
         final Duration delay = connectorConfig.retryDelay();
         int tryCount = 0;
+        final boolean isReplicationSlotBehindOffsetStore = offset.compareTo(defaultStartingPos) > 0;
         while (true) {
             try {
+                if (connectorConfig.slotSeekToKnownOffsetOnStart()
+                        && isReplicationSlotBehindOffsetStore) {
+                    advanceReplicationSlot(walPosition);
+                }
                 return createReplicationStream(lsn, walPosition);
             } catch (Exception e) {
                 String message = "Failed to start replication stream at " + lsn;
@@ -406,11 +817,89 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                 } else {
                     LOGGER.warn(
                             message + ", waiting for {} ms and retrying, attempt number {} over {}",
-                            delay,
+                            delay.toMillis(),
                             tryCount,
-                            maxRetries);
+                            maxRetries,
+                            e);
                     final Metronome metronome = Metronome.sleeper(delay, Clock.SYSTEM);
                     metronome.pause();
+                }
+            }
+        }
+    }
+
+    // Debezium 2.7 has no offset.seek.to.slot.on.start config, so an offset that is merely older
+    // than the slot's restart LSN is still honoured, as it was before 3.x.
+    private boolean shouldIgnoreExistingOffsetPosition(Lsn offset) {
+        return offset == null || !offset.isValid();
+    }
+
+    protected void advanceReplicationSlot(WalPositionLocator walPosition) throws SQLException {
+        Lsn lsn =
+                walPosition.getLastCommitStoredLsn() != null
+                        ? walPosition.getLastCommitStoredLsn()
+                        : walPosition.getLastEventStoredLsn();
+        if (lsn == null || !connectorConfig.isFlushLsnOnSource()) {
+            return;
+        }
+        try (Statement stmt = pgConnection().createStatement()) {
+            String seekCommand =
+                    String.format(
+                            "SELECT pg_replication_slot_advance('%s', '%s')",
+                            slotName, lsn.asString());
+            LOGGER.info("Seeking to {} on the replication slot with command {}", lsn, seekCommand);
+            stmt.execute(seekCommand);
+        } catch (PSQLException e) {
+            if (e.getMessage()
+                            .matches(
+                                    "ERROR: function pg_replication_slot_advance.*does not exist(.|\\n)*")
+                    || PSQLState.UNDEFINED_FUNCTION.getState().equals(e.getSQLState())) {
+                LOGGER.info(
+                        "Postgres server doesn't support the command pg_replication_slot_advance(). Not seeking to last known offset.");
+            } else if (e.getMessage()
+                            .matches(
+                                    "ERROR: must be superuser or replication role to use replication slots(.|\\n)*")
+                    || SQL_STATE_INSUFFICIENT_PRIVILEGE.equals(e.getSQLState())) {
+                LOGGER.warn(
+                        "Unable to use pg_replication_slot_advance() function. The Postgres server is likely on an old RDS version or privileges are not correctly set",
+                        e);
+            } else if (e.getMessage().matches("ERROR: cannot advance replication slot to.*")
+                    || PSQLState.OBJECT_NOT_IN_STATE.getState().equals(e.getSQLState())) {
+                switch (connectorConfig.getEventProcessingFailureHandlingMode()) {
+                    case FAIL:
+                        throw new DebeziumException(
+                                String.format(
+                                        "Cannot seek to the last known offset '%s' on replication slot '%s'. Error from server: %s",
+                                        lsn.asString(), slotName, e.getMessage()));
+                    case WARN:
+                        LOGGER.warn(
+                                "Cannot seek to the last known offset '{}' on replication slot '{}'. Error from server: '{}'",
+                                lsn.asString(),
+                                slotName,
+                                e.getMessage(),
+                                e);
+                        break;
+                    case SKIP:
+                    case IGNORE:
+                        LOGGER.debug(
+                                "Cannot seek to the last known offset '{}' on replication slot '{}'. Error from server: '{}'",
+                                lsn.asString(),
+                                slotName,
+                                e.getMessage(),
+                                e);
+                        break;
+                }
+            } else {
+                switch (connectorConfig.getEventProcessingFailureHandlingMode()) {
+                    case FAIL:
+                        throw new DebeziumException(e);
+                    case WARN:
+                        LOGGER.warn("Unexpected error while trying to seek LSN", e);
+                        break;
+                    case SKIP:
+                    case IGNORE:
+                        LOGGER.debug("Unexpected error while trying to seek LSN", e);
+                        break;
                 }
             }
         }
@@ -421,6 +910,9 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         // See https://www.postgresql.org/docs/current/logical-replication-quick-setup.html
         // For pgoutput specifically, the publication must be created before the slot.
         initPublication();
+
+        initReplicaIdentity();
+
         if (!hasInitedSlot) {
             initReplicationSlot();
         }
@@ -456,7 +948,47 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                             "CREATE_REPLICATION_SLOT \"%s\" %s LOGICAL %s",
                             slotName, tempPart, plugin.getPostgresPluginName());
             LOGGER.info("Creating replication slot with command {}", createCommand);
-            stmt.execute(createCommand);
+
+            final int maxRetries = connectorConfig.maxRetries();
+            final Duration delay = connectorConfig.retryDelay();
+            int tryCount = 0;
+            while (true) {
+                try {
+                    stmt.execute(createCommand);
+                    break;
+                } catch (SQLException ex) {
+                    // intercept the statement timeout error (due to query_canceled or
+                    // lock_not_available) and retry
+                    // ref: https://www.postgresql.org/docs/current/errcodes-appendix.html
+                    if (ex.getSQLState().equals("57014") || ex.getSQLState().equals("55P03")) {
+                        String message =
+                                "Creation of replication slot failed; "
+                                        + "query to create replication slot timed out, please make sure that there are no long running queries on the database.";
+                        if (++tryCount > maxRetries) {
+                            throw new DebeziumException(message, ex);
+                        } else {
+                            LOGGER.warn(
+                                    "{} Waiting for {} and retrying, attempt number {} over {}",
+                                    message,
+                                    delay,
+                                    tryCount,
+                                    maxRetries,
+                                    ex);
+                            final Metronome metronome = Metronome.parker(delay, Clock.SYSTEM);
+                            try {
+                                metronome.pause();
+                            } catch (InterruptedException e) {
+                                LOGGER.warn(
+                                        "Slot creation retry sleep interrupted by exception: {}",
+                                        e.getMessage());
+                                Thread.currentThread().interrupt();
+                            }
+                        }
+                    } else {
+                        throw ex;
+                    }
+                }
+            }
             // when we are in Postgres 9.4+, we can parse the slot creation info,
             // otherwise, it returns nothing
             if (canExportSnapshot) {
@@ -468,7 +1000,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
     }
 
     protected BaseConnection pgConnection() throws SQLException {
-        return (BaseConnection) connection(false);
+        return connection(false).unwrap(BaseConnection.class);
     }
 
     private SlotCreationResult parseSlotCreation(ResultSet rs) {
@@ -495,13 +1027,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
 
         try {
             try {
-                s =
-                        startPgReplicationStream(
-                                startLsn,
-                                plugin.forceRds()
-                                        ? messageDecoder::optionsWithoutMetadata
-                                        : messageDecoder::optionsWithMetadata);
-                messageDecoder.setContainsMetadata(plugin.forceRds() ? false : true);
+                s = startPgReplicationStream(startLsn, messageDecoder::defaultOptions);
             } catch (PSQLException e) {
                 LOGGER.debug(
                         "Could not register for streaming, retrying without optional options", e);
@@ -512,29 +1038,10 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                     initReplicationSlot();
                 }
 
-                s =
-                        startPgReplicationStream(
-                                startLsn,
-                                plugin.forceRds()
-                                        ? messageDecoder::optionsWithoutMetadata
-                                        : messageDecoder::optionsWithMetadata);
-                messageDecoder.setContainsMetadata(plugin.forceRds() ? false : true);
+                s = startPgReplicationStream(startLsn, messageDecoder::defaultOptions);
             }
         } catch (PSQLException e) {
-            if (e.getMessage().matches("(?s)ERROR: option .* is unknown.*")) {
-                // It is possible we are connecting to an old wal2json plug-in
-                LOGGER.warn(
-                        "Could not register for streaming with metadata in messages, falling back to messages without metadata");
-
-                // re-init the slot after a failed start of slot, as this
-                // may have closed the slot
-                if (useTemporarySlot()) {
-                    initReplicationSlot();
-                }
-
-                s = startPgReplicationStream(startLsn, messageDecoder::optionsWithoutMetadata);
-                messageDecoder.setContainsMetadata(false);
-            } else if (e.getMessage()
+            if (e.getMessage()
                     .matches("(?s)ERROR: requested WAL segment .* has already been removed.*")) {
                 LOGGER.error("Cannot rewind to last processed WAL position", e);
                 throw new ConnectException(
@@ -568,7 +1075,9 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                         "Streaming requested from LSN {}, received LSN {}",
                         startLsn,
                         lastReceiveLsn);
-                if (reachEnd(lastReceivedLsn)) {
+                // Copied from Flink CDC: stop delivering messages once the bounded ending LSN is
+                // reached so streaming can be used for bounded backfill of snapshot chunks.
+                if (reachEnd(lastReceiveLsn)) {
                     lastReceivedLsn = Lsn.valueOf(stream.getLastReceiveLSN());
                     LOGGER.trace("Received message at LSN {}", lastReceivedLsn);
                     processor.process(new ReplicationMessage.NoopMessage(null, null));
@@ -591,7 +1100,8 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                         "Streaming requested from LSN {}, received LSN {}",
                         startLsn,
                         lastReceiveLsn);
-
+                // Copied from Flink CDC: stop delivering messages once the bounded ending LSN is
+                // reached so streaming can be used for bounded backfill of snapshot chunks.
                 if (reachEnd(lastReceiveLsn)) {
                     lastReceivedLsn = Lsn.valueOf(stream.getLastReceiveLSN());
                     LOGGER.trace("Received message at LSN {}", lastReceivedLsn);
@@ -629,14 +1139,21 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
 
             @Override
             public void flushLsn(Lsn lsn) throws SQLException {
-                doFlushLsn(lsn);
+                if (connectorConfig.isFlushLsnOnSource()) {
+                    doFlushLsn(lsn);
+                }
             }
 
             private void doFlushLsn(Lsn lsn) throws SQLException {
-                stream.setFlushedLSN(lsn.asLogSequenceNumber());
-                stream.setAppliedLSN(lsn.asLogSequenceNumber());
-
-                stream.forceUpdateStatus();
+                LogSequenceNumber newLsn = lsn.asLogSequenceNumber();
+                if (stream.getLastFlushedLSN().compareTo(newLsn) < 0) {
+                    stream.setFlushedLSN(newLsn);
+                }
+                if (stream.getLastAppliedLSN().compareTo(newLsn) < 0) {
+                    stream.setAppliedLSN(newLsn);
+                }
+                stream.forceUpdateStatus(); // Force update regardless as this acts as a
+                // keep-alive mechanism
             }
 
             @Override
@@ -657,10 +1174,19 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                                                 "Forcing status update with replication stream");
                                         stream.forceUpdateStatus();
                                         metronome.pause();
+                                    } catch (InterruptedException ie) {
+                                        LOGGER.debug(
+                                                "Keep-alive thread interrupted, shutting down");
+                                        Thread.currentThread().interrupt();
+                                        return;
                                     } catch (Exception exp) {
-                                        throw new RuntimeException(
-                                                "received unexpected exception will perform keep alive",
+                                        // Immediately log the error. Don't rethrow the exception,
+                                        // because it will
+                                        // never be seen (or be seen in a timely manner).
+                                        LOGGER.error(
+                                                "Unexpected exception while performing keepalive status update on the replication stream",
                                                 exp);
+                                        return;
                                     }
                                 }
                             });
@@ -697,6 +1223,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                 return startLsn;
             }
 
+            /** Copied from Flink CDC: whether the received LSN is past the bounded ending LSN. */
             private boolean reachEnd(Lsn receivedLsn) {
                 if (receivedLsn == null) {
                     return false;
@@ -708,6 +1235,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         };
     }
 
+    /** Copied from Flink CDC: sets the LSN at which bounded streaming should stop. */
     public void setEndingPos(Lsn endingPos) {
         this.endingPos = endingPos;
     }
@@ -721,6 +1249,11 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                     configurator)
             throws SQLException {
         assert lsn != null;
+
+        // Debezium 2.7 has no lsn.flush.mode config; the pgjdbc driver's automatic keepalive
+        // flush is simply not enabled, which is the pre-3.x behaviour.
+        LOGGER.info("Starting replication stream from LSN {}", lsn);
+
         ChainedLogicalStreamBuilder streamBuilder =
                 pgConnection()
                         .getReplicationAPI()
@@ -807,8 +1340,9 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         private PostgresConnectorConfig.LogicalDecoder plugin =
                 PostgresConnectorConfig.LogicalDecoder.DECODERBUFS;
         private boolean dropSlotOnClose = DEFAULT_DROP_SLOT_ON_CLOSE;
+        // Not part of ReplicationConnection.Builder at Debezium 2.7; always off.
+        private boolean createFailOverSlot = false;
         private Duration statusUpdateIntervalVal;
-        private boolean doSnapshot;
         private TypeRegistry typeRegistry;
         private PostgresSchema schema;
         private Properties slotStreamParams = new Properties();
@@ -862,6 +1396,11 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
             return this;
         }
 
+        public ReplicationConnectionBuilder createFailOverSlot(final boolean createFailOverSlot) {
+            this.createFailOverSlot = createFailOverSlot;
+            return this;
+        }
+
         @Override
         public ReplicationConnectionBuilder streamParams(final String slotStreamParams) {
             if (slotStreamParams != null && !slotStreamParams.isEmpty()) {
@@ -889,12 +1428,6 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
         }
 
         @Override
-        public Builder doSnapshot(boolean doSnapshot) {
-            this.doSnapshot = doSnapshot;
-            return this;
-        }
-
-        @Override
         public Builder jdbcMetadataConnection(PostgresConnection jdbcConnection) {
             this.jdbcConnection = jdbcConnection;
             return this;
@@ -911,7 +1444,7 @@ public class PostgresReplicationConnection extends JdbcConnection implements Rep
                     publicationAutocreateMode,
                     plugin,
                     dropSlotOnClose,
-                    doSnapshot,
+                    createFailOverSlot,
                     statusUpdateIntervalVal,
                     jdbcConnection,
                     typeRegistry,

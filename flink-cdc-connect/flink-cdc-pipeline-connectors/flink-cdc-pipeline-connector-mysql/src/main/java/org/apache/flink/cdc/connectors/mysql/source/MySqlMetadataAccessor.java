@@ -40,8 +40,13 @@ public class MySqlMetadataAccessor implements MetadataAccessor {
 
     public MySqlMetadataAccessor(MySqlSourceConfig sourceConfig) {
         this.sourceConfig = sourceConfig;
+        // MySqlPartition is (serverName, databaseName) from Debezium 2.x on.
         this.partition =
-                new MySqlPartition(sourceConfig.getMySqlConnectorConfig().getLogicalName());
+                new MySqlPartition(
+                        sourceConfig.getMySqlConnectorConfig().getLogicalName(),
+                        sourceConfig.getDatabaseList().isEmpty()
+                                ? null
+                                : sourceConfig.getDatabaseList().get(0));
     }
 
     /**

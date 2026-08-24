@@ -29,15 +29,14 @@ import io.debezium.connector.oracle.OracleConnectorConfig;
 import io.debezium.connector.oracle.OracleDatabaseSchema;
 import io.debezium.connector.oracle.OracleOffsetContext;
 import io.debezium.connector.oracle.OraclePartition;
-import io.debezium.connector.oracle.OracleStreamingChangeEventSourceMetrics;
 import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSource;
+import io.debezium.connector.oracle.logminer.LogMinerStreamingChangeEventSourceMetrics;
 import io.debezium.connector.oracle.logminer.processor.LogMinerEventProcessor;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.relational.TableId;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 /** The task to work for fetching data of Oracle table stream split. */
 @Internal
@@ -64,6 +63,7 @@ public class OracleStreamFetchTask implements FetchTask<SourceSplitBase> {
                         sourceFetchContext.getDatabaseSchema(),
                         sourceFetchContext.getSourceConfig().getOriginDbzConnectorConfig(),
                         sourceFetchContext.getStreamingChangeEventSourceMetrics(),
+                        sourceFetchContext.getSnapshotterService(),
                         split);
         StoppableChangeEventSourceContext changeEventSourceContext =
                 new StoppableChangeEventSourceContext();
@@ -91,20 +91,26 @@ public class OracleStreamFetchTask implements FetchTask<SourceSplitBase> {
     /**
      * A wrapped task to read all redo log for table and also supports read bounded (from
      * lowWatermark to highWatermark) redo log.
+     *
+     * <p>Debezium 2.7 note: this extends the flink-shadowed {@link
+     * LogMinerStreamingChangeEventSource} purely so that {@code createProcessor} — {@code private}
+     * in vanilla 2.7.4 — can be overridden, letting {@link EventProcessorFactory} substitute
+     * bounded-aware subclasses of the three concrete {@code LogMinerEventProcessor}
+     * implementations. Debezium 2.7 offers no buffer-agnostic per-row hook on the streaming source
+     * itself (the {@code processEvent} hook that made a single subclass sufficient on the 3.6
+     * target arrives with {@code AbstractLogMinerStreamingChangeEventSource} in Debezium 3.x), so
+     * the substitution has to happen at processor-construction time.
      */
     public static class RedoLogSplitReadTask extends LogMinerStreamingChangeEventSource {
 
-        private static final Logger LOG = LoggerFactory.getLogger(RedoLogSplitReadTask.class);
         private final StreamSplit redoLogSplit;
-        EventDispatcher<OraclePartition, TableId> eventDispatcher;
         private final WatermarkDispatcher watermarkDispatcher;
         private final ErrorHandler errorHandler;
         private final OracleConnectorConfig connectorConfig;
         private final OracleConnection connection;
-
+        private final EventDispatcher<OraclePartition, TableId> eventDispatcher;
         private final OracleDatabaseSchema schema;
-
-        private final OracleStreamingChangeEventSourceMetrics metrics;
+        private final LogMinerStreamingChangeEventSourceMetrics metrics;
 
         public RedoLogSplitReadTask(
                 OracleConnectorConfig connectorConfig,
@@ -114,7 +120,8 @@ public class OracleStreamFetchTask implements FetchTask<SourceSplitBase> {
                 ErrorHandler errorHandler,
                 OracleDatabaseSchema schema,
                 Configuration jdbcConfig,
-                OracleStreamingChangeEventSourceMetrics metrics,
+                LogMinerStreamingChangeEventSourceMetrics metrics,
+                SnapshotterService snapshotterService,
                 StreamSplit redoLogSplit) {
             super(
                     connectorConfig,
@@ -124,28 +131,22 @@ public class OracleStreamFetchTask implements FetchTask<SourceSplitBase> {
                     Clock.SYSTEM,
                     schema,
                     jdbcConfig,
-                    metrics);
+                    metrics,
+                    snapshotterService);
             this.redoLogSplit = redoLogSplit;
-            this.eventDispatcher = eventDispatcher;
             this.watermarkDispatcher = watermarkDispatcher;
             this.errorHandler = errorHandler;
             this.connectorConfig = connectorConfig;
             this.connection = connection;
-            this.metrics = metrics;
+            this.eventDispatcher = eventDispatcher;
             this.schema = schema;
-        }
-
-        @Override
-        public void execute(
-                ChangeEventSourceContext context,
-                OraclePartition partition,
-                OracleOffsetContext offsetContext) {
-            super.execute(context, partition, offsetContext);
+            this.metrics = metrics;
         }
 
         /**
-         * Delegate {@link EventProcessorFactory} to produce a LogMinerEventProcessor with enhanced
-         * processRow method to distinguish whether is bounded.
+         * Substitutes processors whose {@code processRow} stops the redo-log read once the split's
+         * high watermark is reached, so a snapshot split's backfill terminates instead of streaming
+         * forever.
          */
         @Override
         protected LogMinerEventProcessor createProcessor(

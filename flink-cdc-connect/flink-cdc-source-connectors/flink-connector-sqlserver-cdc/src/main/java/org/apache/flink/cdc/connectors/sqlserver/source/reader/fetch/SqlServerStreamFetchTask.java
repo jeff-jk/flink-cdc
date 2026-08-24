@@ -36,11 +36,16 @@ import io.debezium.connector.sqlserver.SqlServerPartition;
 import io.debezium.connector.sqlserver.SqlServerStreamingChangeEventSource;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
+import io.debezium.pipeline.notification.NotificationService;
 import io.debezium.pipeline.source.spi.ChangeEventSource;
 import io.debezium.relational.TableId;
+import io.debezium.schema.SchemaFactory;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.Collections;
 
 import static org.apache.flink.cdc.connectors.sqlserver.source.offset.LsnOffset.NO_STOPPING_OFFSET;
 
@@ -65,6 +70,7 @@ public class SqlServerStreamFetchTask implements FetchTask<SourceSplitBase> {
         StreamSplitReadTask redoLogSplitReadTask =
                 new StreamSplitReadTask(
                         sourceFetchContext.getDbzConnectorConfig(),
+                        sourceFetchContext.getSnapshotterService(),
                         sourceFetchContext.getConnection(),
                         sourceFetchContext.getMetaDataConnection(),
                         sourceFetchContext.getEventDispatcher(),
@@ -109,6 +115,7 @@ public class SqlServerStreamFetchTask implements FetchTask<SourceSplitBase> {
 
         public StreamSplitReadTask(
                 SqlServerConnectorConfig connectorConfig,
+                SnapshotterService snapshotterService,
                 SqlServerConnection connection,
                 SqlServerConnection metadataConnection,
                 EventDispatcher<SqlServerPartition, TableId> eventDispatcher,
@@ -123,7 +130,15 @@ public class SqlServerStreamFetchTask implements FetchTask<SourceSplitBase> {
                     eventDispatcher,
                     errorHandler,
                     Clock.system(),
-                    schema);
+                    schema,
+                    // Debezium 2.x requires a NotificationService; Flink CDC does not use
+                    // Debezium notifications, so wire an empty channel list.
+                    new NotificationService<>(
+                            Collections.emptyList(),
+                            connectorConfig,
+                            SchemaFactory.get(),
+                            eventDispatcher::enqueueNotification),
+                    snapshotterService);
             this.lsnSplit = lsnSplit;
             this.watermarkDispatcher = watermarkDispatcher;
             this.errorHandler = errorHandler;
@@ -165,6 +180,14 @@ public class SqlServerStreamFetchTask implements FetchTask<SourceSplitBase> {
                 SqlServerOffsetContext offsetContext)
                 throws InterruptedException {
             this.context = context;
+            // Keep this. In vanilla Debezium the ChangeEventSourceCoordinator calls init() before
+            // driving the streaming source, and
+            // SqlServerStreamingChangeEventSource#executeIteration
+            // only assigns effectiveOffset *after* its `shouldStream()` early-return, so on that
+            // path init() is the sole writer. (Contrast the Oracle fetch tasks, where the same call
+            // was removed because AbstractLogMinerStreamingChangeEventSource#execute assigns
+            // effectiveOffset from its own argument unconditionally.)
+            init(offsetContext);
             super.execute(context, partition, offsetContext);
         }
     }
@@ -177,6 +200,33 @@ public class SqlServerStreamFetchTask implements FetchTask<SourceSplitBase> {
         @Override
         public boolean isRunning() {
             return taskRunning;
+        }
+
+        // Debezium 2.x additions: the pause/resume protocol used by blocking snapshots. Flink CDC
+        // performs chunk-based snapshots itself, so pausing is never requested.
+        @Override
+        public boolean isPaused() {
+            return false;
+        }
+
+        @Override
+        public void resumeStreaming() {
+            // no-op
+        }
+
+        @Override
+        public void waitSnapshotCompletion() {
+            // no-op
+        }
+
+        @Override
+        public void streamingPaused() {
+            // no-op
+        }
+
+        @Override
+        public void waitStreamingPaused() {
+            // no-op
         }
     }
 }

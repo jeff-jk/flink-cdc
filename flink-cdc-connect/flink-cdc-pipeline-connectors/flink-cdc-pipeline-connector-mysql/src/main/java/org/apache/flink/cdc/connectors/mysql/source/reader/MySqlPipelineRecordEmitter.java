@@ -315,7 +315,12 @@ public class MySqlPipelineRecordEmitter extends MySqlRecordEmitter<Event> {
                                     false);
             mySqlAntlrDdlParser =
                     new MySqlAntlrDdlParser(
-                            true, false, includeComments, null, Tables.TableFilter.includeAll());
+                            true,
+                            false,
+                            includeComments,
+                            null,
+                            Tables.TableFilter.includeAll(),
+                            null);
         }
         return mySqlAntlrDdlParser;
     }

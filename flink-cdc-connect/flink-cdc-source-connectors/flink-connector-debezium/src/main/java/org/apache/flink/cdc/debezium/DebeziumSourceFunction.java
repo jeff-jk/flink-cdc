@@ -36,6 +36,7 @@ import org.apache.flink.cdc.debezium.internal.FlinkDatabaseSchemaHistory;
 import org.apache.flink.cdc.debezium.internal.FlinkOffsetBackingStore;
 import org.apache.flink.cdc.debezium.internal.Handover;
 import org.apache.flink.cdc.debezium.internal.SchemaRecord;
+import org.apache.flink.cdc.debezium.utils.DebeziumPropertiesValidator;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.metrics.Gauge;
 import org.apache.flink.metrics.groups.OperatorMetricGroup;
@@ -190,6 +191,13 @@ public class DebeziumSourceFunction<T> extends RichSourceFunction<T>
      */
     private transient String engineInstanceName;
 
+    /**
+     * The engine name this instance handed its offset state over under, i.e. the key into {@link
+     * FlinkOffsetBackingStore}'s registry. Kept so the entry can be dropped again for an engine
+     * that is cancelled before it is ever configured.
+     */
+    private transient String offsetStoreEngineName;
+
     /** Consume the events from the engine and commit the offset to the engine. */
     private transient DebeziumChangeConsumer changeConsumer;
 
@@ -206,6 +214,9 @@ public class DebeziumSourceFunction<T> extends RichSourceFunction<T>
             Properties properties,
             @Nullable DebeziumOffset specificOffset,
             Validator validator) {
+        // fail fast on Debezium passthrough properties that Debezium 2.x would silently ignore;
+        // this covers the DataStream API, where users hand a Properties straight to the builder
+        DebeziumPropertiesValidator.validate(properties);
         this.deserializer = deserializer;
         this.properties = properties;
         this.specificOffset = specificOffset;
@@ -369,22 +380,44 @@ public class DebeziumSourceFunction<T> extends RichSourceFunction<T>
 
     @Override
     public void run(SourceContext<T> sourceContext) throws Exception {
-        properties.putIfAbsent("name", "engine");
-        properties.setProperty("offset.storage", FlinkOffsetBackingStore.class.getCanonicalName());
-        if (restoredOffsetState != null) {
-            // restored from state
-            properties.setProperty(FlinkOffsetBackingStore.OFFSET_STATE_VALUE, restoredOffsetState);
+        if (engineInstanceName == null) {
+            // not restore from recovery
+            engineInstanceName = UUID.randomUUID().toString();
         }
+        // The offset JSON is handed to the store through a static registry keyed by the engine
+        // name rather than as a custom WorkerConfig property, because the engine name is a
+        // declared engine field on every Debezium engine implementation. See
+        // FlinkOffsetBackingStore's class javadoc for what was measured on Debezium 2.7.4 and why
+        // the mechanism is kept.
+        //
+        // engineInstanceName is deliberately NOT that key. It is persisted in
+        // schemaRecordsState and restored with the job (it identifies the schema history, which
+        // must survive a restore), so it is stable across every attempt of a given job. Two engines
+        // alive in one TaskManager JVM under that key -- a restore overlapping a lingering previous
+        // attempt, or two jobs restored from the same savepoint -- would consume each other's
+        // entry, and the loser would start from no offset at all, i.e. re-snapshot. The engine name
+        // gets a per-instance suffix so the handoff cannot collide. Nothing persists it: the
+        // in-memory store is re-seeded from Flink state on every start, and the engine name is only
+        // used as the namespace of that same in-memory store within one run.
+        //
+        // Behaviour change to declare: release-3.6.0 did properties.putIfAbsent("name", "engine"),
+        // so a user-supplied debezium.name won. It is now overridden unconditionally, because the
+        // value is load-bearing for the offset handoff above. The engine name is not persisted
+        // anywhere; the user-visible effect is that Debezium's log lines and thread names carry a
+        // generated id instead of a stable constant.
+        String engineName = engineInstanceName + "-" + UUID.randomUUID();
+        properties.setProperty("name", engineName);
+        properties.setProperty("offset.storage", FlinkOffsetBackingStore.class.getCanonicalName());
+        // Register unconditionally, so that the store can tell "clean start" (restoredOffsetState
+        // == null) from "the handoff broke" instead of silently re-snapshotting.
+        this.offsetStoreEngineName = engineName;
+        FlinkOffsetBackingStore.registerOffsetState(engineName, restoredOffsetState);
         // DO NOT include schema change, e.g. DDL
         properties.putIfAbsent("include.schema.changes", "false");
         // disable the offset flush totally
         properties.putIfAbsent("offset.flush.interval.ms", String.valueOf(Long.MAX_VALUE));
         // disable tombstones
         properties.setProperty("tombstones.on.delete", "false");
-        if (engineInstanceName == null) {
-            // not restore from recovery
-            engineInstanceName = UUID.randomUUID().toString();
-        }
         // history instance name to initialize FlinkDatabaseHistory
         properties.setProperty(
                 FlinkDatabaseHistory.DATABASE_HISTORY_INSTANCE_NAME, engineInstanceName);
@@ -393,7 +426,8 @@ public class DebeziumSourceFunction<T> extends RichSourceFunction<T>
         // see
         // https://stackoverflow.com/questions/57147584/debezium-error-schema-isnt-know-to-this-connector
         // and https://debezium.io/blog/2018/03/16/note-on-database-history-topic-configuration/
-        properties.setProperty("database.history", determineDatabase().getCanonicalName());
+        // Debezium 2.x: 'database.history' was renamed to 'schema.history.internal'
+        properties.setProperty("schema.history.internal", determineDatabase().getCanonicalName());
 
         // we have to filter out the heartbeat events, otherwise the deserializer will fail
         String dbzHeartbeatPrefix =
@@ -547,6 +581,10 @@ public class DebeziumSourceFunction<T> extends RichSourceFunction<T>
             }
 
             debeziumStarted = false;
+
+            // An engine that never reached OffsetBackingStore#configure still owns a registry
+            // entry; drop it. Mirrors DatabaseHistoryUtil#removeHistory. Idempotent.
+            FlinkOffsetBackingStore.unregisterOffsetState(offsetStoreEngineName);
 
             if (handover != null) {
                 handover.close();

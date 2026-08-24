@@ -323,9 +323,16 @@ The online mining mode can be used without writing the data dictionary to the re
 
 ### Q2: Operation error caused by: io debezium. DebeziumException: Supplemental logging not configured for table xxx.  Use command: alter table XXX add supplementary log data (all) columns?
 
-For Oracle version 11, debezium will set tableidcasesensitive to true by default, resulting in the table name being updated to lowercase. Therefore, the table completion log setting cannot be queried in Oracle, resulting in the false alarm of "supplementary logging not configured for table error".
+Earlier versions of this answer suggested setting `database.tablename.case.insensitive` (or `debezium.database.tablename.case.insensitive`) to `false`. That does not work, and never did on the Debezium versions Flink CDC bundles: the string has zero occurrences in any jar of Debezium 1.9.8.Final (which Flink CDC used to bundle) or Debezium 2.7.4.Final (which it bundles now), so Debezium does not recognise it as a configuration key and silently ignores it. Flink CDC therefore rejects it at job submission instead of letting it look effective.
 
-If it is the DataStream API, add the configuration item of debezium 'database.tablename.case.insensitive' = 'false'. If the SQL API is used, add the configuration item 'debezium.database.tablename.case.insensitive' = 'false' in the option of the table
+Debezium decides Oracle table-name case sensitivity for itself, and the decision is the same on both versions: `StreamingAdapter#getTableNameCaseSensitivity` returns `SENSITIVE`, and the XStream adapter's Oracle-11 branch returns `SENSITIVE` as well. No configuration option changes it.
+
+Note also that neither version raises the exception quoted above for a *table*: on Debezium 1.9.8.Final and 2.7.4.Final alike, a table missing `(ALL) COLUMNS` supplemental logging is a warning ("only explicitly changed columns will be captured"), and only the *database*-level check throws. So configure supplemental logging as the message asks, spelling schema and table exactly as Oracle stores them (unquoted identifiers are upper case):
+
+```sql
+ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;
+ALTER TABLE <SCHEMA>.<TABLE> ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;
+```
 
 ### Q3: How does Oracle CDC switch to XStream?
 

@@ -144,7 +144,7 @@ class PostgresSourceExampleTest extends PostgresTestBase {
 
         inventoryDatabase.createAndInitialize();
         Properties debeziumProps = new Properties();
-        debeziumProps.setProperty("snapshot.mode", "never");
+        debeziumProps.setProperty("snapshot.mode", "no_data");
 
         JdbcIncrementalSource<RowData> postgresIncrementalSource =
                 PostgresSourceBuilder.PostgresIncrementalSource.<RowData>builder()

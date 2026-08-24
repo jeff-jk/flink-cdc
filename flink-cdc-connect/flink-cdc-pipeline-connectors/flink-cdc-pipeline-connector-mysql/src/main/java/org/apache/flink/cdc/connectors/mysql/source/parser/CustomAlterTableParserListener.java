@@ -96,7 +96,8 @@ public class CustomAlterTableParserListener extends MySqlParserBaseListener {
                             tableId,
                             original.columns(),
                             original.primaryKeyColumnNames(),
-                            original.defaultCharsetName());
+                            original.defaultCharsetName(),
+                            original.attributes());
             parser.signalCreateTable(tableId, ctx);
             Schema.Builder builder = Schema.newBuilder();
             original.columns().forEach(column -> builder.column(toCdcColumn(column)));
@@ -170,7 +171,8 @@ public class CustomAlterTableParserListener extends MySqlParserBaseListener {
     public void enterColumnDeclaration(MySqlParser.ColumnDeclarationContext ctx) {
         parser.runIfNotNull(
                 () -> {
-                    String columnName = parser.parseName(ctx.uid());
+                    // ColumnDeclarationContext exposes fullColumnName() at 2.7, not uid().
+                    String columnName = parser.parseName(ctx.fullColumnName().uid());
                     ColumnEditor columnEditor = Column.editor().name(columnName);
                     if (columnDefinitionListener == null) {
                         columnDefinitionListener =

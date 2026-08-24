@@ -48,6 +48,36 @@ limitations under the License.
             <groupId>io.debezium</groupId>
             <artifactId>debezium-connector-vitess</artifactId>
             <version>${debezium.version}</version>
+            <!--
+              debezium-connector-vitess:3.6.1.Final declares junit-jupiter and
+              junit-platform-launcher at COMPILE scope in its own POM, so without these exclusions
+              370 org/junit/platform classes plus opentest4j and apiguardian end up inside the
+              released flink-sql-connector-vitess-cdc uber jar.
+
+              At the 2.7.4.Final this branch targets that upstream bug is NOT present: the
+              debezium-connector-vitess:2.7.4.Final POM declares no org.junit.jupiter or
+              org.junit.platform dependency at all (only junit:junit at test scope). The
+              exclusions below are therefore inert here and kept only so a later Debezium bump
+              cannot re-introduce the leak silently.
+            -->
+            <exclusions>
+                <exclusion>
+                    <groupId>org.junit.jupiter</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.junit.platform</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.opentest4j</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.apiguardian</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <dependency>

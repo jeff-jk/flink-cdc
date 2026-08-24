@@ -63,8 +63,15 @@ public class OracleSchema {
         tables.overwriteTable(tables.editOrCreateTable(tableId).create());
 
         try {
-            oracleConnection.readSchemaForCapturedTables(
-                    tables, tableId.catalog(), tableId.schema(), null, false, tableIdSet);
+            // Debezium 3.x removed OracleConnection#readSchemaForCapturedTables; the equivalent is
+            // readSchema() restricted to the captured tables by a TableFilter.
+            oracleConnection.readSchema(
+                    tables,
+                    tableId.catalog(),
+                    tableId.schema(),
+                    Tables.TableFilter.fromPredicate(tableIdSet::contains),
+                    null,
+                    false);
             Table table = tables.forTable(tableId);
             TableChange tableChange = new TableChange(TableChanges.TableChangeType.CREATE, table);
             tableChangeMap.put(tableId, tableChange);

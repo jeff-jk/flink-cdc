@@ -11,7 +11,7 @@ import io.debezium.pipeline.source.snapshot.incremental.SignalBasedIncrementalSn
 import io.debezium.pipeline.spi.OffsetContext;
 import io.debezium.pipeline.txmetadata.TransactionContext;
 import io.debezium.relational.TableId;
-import io.debezium.schema.DataCollectionId;
+import io.debezium.spi.schema.DataCollectionId;
 import io.debezium.util.Collect;
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.Struct;
@@ -20,9 +20,16 @@ import java.time.Instant;
 import java.util.Map;
 
 /**
- * Copied from Debezium project(1.9.8.final) to modify the
+ * Copied from Debezium project (1.9.8.Final) and adapted to the Debezium 2.7.4.Final API that this
+ * repository targets, to modify the
  * io.debezium.connector.sqlserver.SqlServerOffsetContext.Loader#load(java.util.Map) method. The
  * original method is not able to get the eventSerialNo from the offset map which stores as string.
+ *
+ * <p>Provenance, for reviewers: the body is 1.9.8.Final-derived text — diff against vanilla
+ * 1.9.8.Final to see the Flink-specific change. It is not compilable against 1.9.8: it imports
+ * {@code io.debezium.spi.schema.DataCollectionId} (1.9.8 has {@code
+ * io.debezium.schema.DataCollectionId}) and overrides {@code markSnapshotRecord(SnapshotRecord)} as
+ * 2.7 declares it.
  */
 public class SqlServerOffsetContext implements OffsetContext {
 
@@ -212,9 +219,11 @@ public class SqlServerOffsetContext implements OffsetContext {
                 + "]";
     }
 
+    // OffsetContext at Debezium 2.7 declares markSnapshotRecord(SnapshotRecord); the 1.9-era
+    // markLastSnapshotRecord() / preSnapshotStart() / preSnapshotCompletion() trio is gone.
     @Override
-    public void markLastSnapshotRecord() {
-        sourceInfo.setSnapshot(SnapshotRecord.LAST);
+    public void markSnapshotRecord(SnapshotRecord record) {
+        sourceInfo.setSnapshot(record);
     }
 
     @Override

@@ -35,11 +35,11 @@ import org.apache.flink.cdc.connectors.postgres.source.utils.CustomPostgresSchem
 import org.apache.flink.cdc.connectors.postgres.source.utils.TableDiscoveryUtils;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
 import io.debezium.connector.postgresql.PostgresObjectUtils;
 import io.debezium.connector.postgresql.PostgresSchema;
 import io.debezium.connector.postgresql.PostgresTaskContext;
-import io.debezium.connector.postgresql.PostgresTopicSelector;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.PostgresConnectionUtils;
 import io.debezium.connector.postgresql.connection.PostgresReplicationConnection;
@@ -47,7 +47,7 @@ import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
 import io.debezium.relational.history.TableChanges.TableChange;
-import io.debezium.schema.TopicSelector;
+import io.debezium.spi.topic.TopicNamingStrategy;
 
 import javax.annotation.Nullable;
 
@@ -105,18 +105,21 @@ public class PostgresDialect implements JdbcDataSourceDialect {
             PostgresConnection jdbcConnection) {
         try {
             PostgresConnectorConfig pgConnectorConfig = sourceConfig.getDbzConnectorConfig();
-            TopicSelector<TableId> topicSelector = PostgresTopicSelector.create(pgConnectorConfig);
+            PostgresObjectUtils.registerServiceProviders(pgConnectorConfig);
+            TopicNamingStrategy<TableId> topicNamingStrategy =
+                    pgConnectorConfig.getTopicNamingStrategy(
+                            CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
             PostgresConnection.PostgresValueConverterBuilder valueConverterBuilder =
                     newPostgresValueConverterBuilder(pgConnectorConfig);
             PostgresSchema schema =
                     PostgresObjectUtils.newSchema(
                             jdbcConnection,
                             pgConnectorConfig,
-                            jdbcConnection.getTypeRegistry(),
-                            topicSelector,
+                            topicNamingStrategy,
                             valueConverterBuilder.build(jdbcConnection.getTypeRegistry()));
             PostgresTaskContext taskContext =
-                    PostgresObjectUtils.newTaskContext(pgConnectorConfig, schema, topicSelector);
+                    PostgresObjectUtils.newTaskContext(
+                            pgConnectorConfig, schema, topicNamingStrategy);
             return (PostgresReplicationConnection)
                     createReplicationConnection(
                             taskContext, jdbcConnection, false, pgConnectorConfig);

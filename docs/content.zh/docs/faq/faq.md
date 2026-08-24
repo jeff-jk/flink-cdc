@@ -318,7 +318,16 @@ ChangeStream 需要 MongoDB 以副本集或者分片模式运行，本地测试�
 
 ### Q2: 作业报错 Caused by: io.debezium.DebeziumException: Supplemental logging not configured for table xxx. Use command: ALTER TABLE xxx ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS， 怎么办呢？
 
-对于 oracle11 版本，debezium 会默认把 tableIdCaseInsensitive 设置为true, 导致表名被更新为小写，因此在oracle中查询不到 这个表补全日志设置，导致误报这个Supplemental logging not configured for table 错误”。 添加 debezium 的配置项 'database.tablename.case.insensitive' = 'false'， 如果使用 SQL 的方式，则在表的 option 中添加配置项 'debezium.database.tablename.case.insensitive' = 'false'
+本问答早期版本建议添加配置项 `database.tablename.case.insensitive` = `false`（SQL 方式为 `debezium.database.tablename.case.insensitive`）。该做法无效，在 Flink CDC 所捆绑的 Debezium 版本上从未生效过：该字符串在 Debezium 1.9.8.Final（Flink CDC 曾捆绑的版本）与 Debezium 2.7.4.Final（当前捆绑的版本）的任何 jar 中出现次数均为 0，Debezium 并不将其识别为配置项，会静默忽略。因此 Flink CDC 现在会在作业提交时直接拒绝该配置，而不是让它看起来生效。
+
+Oracle 表名的大小写敏感性由 Debezium 自行决定，且两个版本的结论一致：`StreamingAdapter#getTableNameCaseSensitivity` 返回 `SENSITIVE`，XStream adapter 针对 Oracle 11 的分支同样返回 `SENSITIVE`。没有任何配置项可以改变它。
+
+另请注意：这两个版本都不会因为**某张表**缺少补全日志而抛出上述异常。在 Debezium 1.9.8.Final 和 2.7.4.Final 中，表级别缺少 `(ALL) COLUMNS` 补全日志只会产生一条警告（"only explicitly changed columns will be captured"），只有**数据库级别**的检查才会抛出异常。所以请按报错信息的提示配置补全日志，并且 schema 名与表名要与 Oracle 中实际存储的大小写一致（未加引号的标识符为大写）：
+
+```sql
+ALTER DATABASE ADD SUPPLEMENTAL LOG DATA;
+ALTER TABLE <SCHEMA>.<TABLE> ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;
+```
 
 ### Q3: Oracle CDC 如何切换成 XStream 的方式？
 
