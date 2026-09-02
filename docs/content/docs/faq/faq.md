@@ -325,7 +325,7 @@ The online mining mode can be used without writing the data dictionary to the re
 
 For Oracle version 11, debezium will set tableidcasesensitive to true by default, resulting in the table name being updated to lowercase. Therefore, the table completion log setting cannot be queried in Oracle, resulting in the false alarm of "supplementary logging not configured for table error".
 
-If it is the DataStream API, add the configuration item of debezium 'database.tablename.case.insensitive' = 'false'. If the SQL API is used, add the configuration item 'debezium.database.tablename.case.insensitive' = 'false' in the option of the table
+Debezium removed the `database.tablename.case.insensitive` option in 3.x, and Flink CDC now rejects it at job submission rather than letting it be silently ignored. Debezium 3.x resolves table-id case sensitivity from the database itself, so on a supported Oracle version no configuration is required. If you are still on Oracle 11 and hit this error, upgrade the database or use an older Flink CDC release, which is the only version that carried the workaround.
 
 ### Q3: How does Oracle CDC switch to XStream?
 

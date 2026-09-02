@@ -58,11 +58,29 @@ public class FlinkJsonTableChangeSerializer implements TableChanges.TableChanges
 
         document.setString("type", tableChange.getType().name());
         document.setString("id", tableChange.getId().toDoubleQuotedString());
-        document.setDocument("table", toDocument(tableChange.getTable()));
-        document.setString("comment", tableChange.getTable().comment());
+        // A DROP change carries no Table. Under Debezium 1.9 it always did -- TableChanges.drop
+        // took a Table -- but 3.6.1's only overload is drop(TableId), which builds a TableChange
+        // with a null table. Nothing reaches this method with a DROP today
+        // (FlinkDatabaseSchemaHistory
+        // only serialises CREATE/ALTER, and the record emitters only serialise split-state
+        // CREATEs),
+        // but the invariant that made the unconditional dereference safe is gone, so guard it
+        // rather
+        // than leave an NPE waiting for the first caller that does.
+        if (tableChange.getTable() != null) {
+            document.setDocument("table", toDocument(tableChange.getTable()));
+            document.setString("comment", tableChange.getTable().comment());
+        }
         return document;
     }
 
+    // NOTE: Debezium 3.6.1's own JsonTableChangeSerializer also emits an "attributes" array
+    // (Table#attributes(), added after this copy was forked). It is deliberately not emitted here:
+    // adding it would change the schema-history document format that FlinkDatabaseSchemaHistory
+    // persists in Flink state, and none of the connectors in this repository populates table
+    // attributes today. The consequence to record is that table attributes do not survive a Flink
+    // savepoint and are absent from the schema-change records Flink emits, where Debezium's own
+    // output would carry them.
     private Document toDocument(Table table) {
         Document document = Document.create();
 
@@ -127,7 +145,8 @@ public class FlinkJsonTableChangeSerializer implements TableChanges.TableChanges
             } else if (change.getType() == TableChangeType.ALTER) {
                 tableChanges.alter(change.getTable());
             } else if (change.getType() == TableChangeType.DROP) {
-                tableChanges.drop(change.getTable());
+                // Debezium 3.x: TableChanges.drop takes the TableId instead of the Table
+                tableChanges.drop(change.getId());
             }
         }
 

@@ -73,7 +73,8 @@ limitations under the License.
             <!-- fix CVE-2022-26520 https://cve.mitre.org/cgi-bin/cvename.cgi?name=CVE-2022-26520  -->
             <groupId>org.postgresql</groupId>
             <artifactId>postgresql</artifactId>
-            <version>42.7.3</version>
+            <!-- Aligned with Debezium 3.6.1 (needs ChainedLogicalStreamBuilder.withAutomaticFlush) -->
+            <version>42.7.11</version>
         </dependency>
 
         <!-- test dependencies on Debezium -->
@@ -85,9 +86,11 @@ limitations under the License.
             <scope>test</scope>
         </dependency>
 
+        <!-- Debezium 3.x: debezium-core was renamed to debezium-connector-common; its test-jar
+             replaces the old debezium-core test-jar. -->
         <dependency>
             <groupId>io.debezium</groupId>
-            <artifactId>debezium-core</artifactId>
+            <artifactId>debezium-connector-common</artifactId>
             <version>${debezium.version}</version>
             <type>test-jar</type>
             <scope>test</scope>

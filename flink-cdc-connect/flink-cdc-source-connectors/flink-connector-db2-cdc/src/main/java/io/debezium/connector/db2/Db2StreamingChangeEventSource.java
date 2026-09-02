@@ -3,16 +3,17 @@
  *
  * Licensed under the Apache Software License version 2.0, available at http://www.apache.org/licenses/LICENSE-2.0
  */
-
 package io.debezium.connector.db2;
 
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.EventDispatcher;
 import io.debezium.pipeline.source.spi.ChangeTableResultSet;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
+import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.schema.DatabaseSchema;
 import io.debezium.schema.SchemaChangeEvent.SchemaChangeEventType;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
 import org.slf4j.Logger;
@@ -35,10 +36,8 @@ import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
- * Copied from Debezium project(1.9.8.final)
- *
- * <p>A {@link StreamingChangeEventSource} based on DB2 change data capture functionality. A main
- * loop polls database DDL change and change data tables and turns them into change events.
+ * A {@link StreamingChangeEventSource} based on DB2 change data capture functionality. A main loop
+ * polls database DDL change and change data tables and turns them into change events.
  *
  * <p>The connector uses CDC functionality of DB2 that is implemented as as a process that monitors
  * source table and write changes from the table into the change table.
@@ -86,6 +85,9 @@ public class Db2StreamingChangeEventSource
     private final Db2DatabaseSchema schema;
     private final Duration pollInterval;
     private final Db2ConnectorConfig connectorConfig;
+    private Db2OffsetContext effectiveOffsetContext;
+
+    private final SnapshotterService snapshotterService;
 
     public Db2StreamingChangeEventSource(
             Db2ConnectorConfig connectorConfig,
@@ -94,7 +96,8 @@ public class Db2StreamingChangeEventSource
             EventDispatcher<Db2Partition, TableId> dispatcher,
             ErrorHandler errorHandler,
             Clock clock,
-            Db2DatabaseSchema schema) {
+            Db2DatabaseSchema schema,
+            SnapshotterService snapshotterService) {
         this.connectorConfig = connectorConfig;
         this.dataConnection = dataConnection;
         this.metadataConnection = metadataConnection;
@@ -103,6 +106,15 @@ public class Db2StreamingChangeEventSource
         this.clock = clock;
         this.schema = schema;
         this.pollInterval = connectorConfig.getPollInterval();
+        this.snapshotterService = snapshotterService;
+    }
+
+    public void init(Db2OffsetContext offsetContext) {
+
+        this.effectiveOffsetContext =
+                offsetContext != null
+                        ? offsetContext
+                        : new Db2OffsetContext(connectorConfig, TxLogPosition.NULL, null, false);
     }
 
     @Override
@@ -111,10 +123,6 @@ public class Db2StreamingChangeEventSource
             Db2Partition partition,
             Db2OffsetContext offsetContext)
             throws InterruptedException {
-        if (!connectorConfig.getSnapshotMode().shouldStream()) {
-            LOGGER.info("Streaming is not enabled in current configuration");
-            return;
-        }
 
         final Metronome metronome = Metronome.sleeper(pollInterval, clock);
         final Queue<Db2ChangeTable> schemaChangeCheckpoints =
@@ -136,13 +144,20 @@ public class Db2StreamingChangeEventSource
             // otherwise we might skip an incomplete transaction after restart
             boolean shouldIncreaseFromLsn = offsetContext.isSnapshotCompleted();
             while (context.isRunning()) {
-                final Lsn currentMaxLsn = dataConnection.getMaxLsn();
+                Lsn currentMaxLsn = null;
+                if (!connectorConfig.isStreamingQueryTimespanEnabled()) {
+                    currentMaxLsn = dataConnection.getMaxLsn();
+                } else {
+                    currentMaxLsn =
+                            dataConnection.getMaxLsnForTimespan(
+                                    lastProcessedPosition.getCommitLsn());
+                }
 
                 // Shouldn't happen if the agent is running, but it is better to guard against such
                 // situation
                 if (!currentMaxLsn.isAvailable()) {
                     LOGGER.warn(
-                            "No maximum LSN recorded in the database; please ensure that the DB2 Agent is running");
+                            "No maximum LSN in the database; please ensure that the DB2 Agent is running");
                     metronome.pause();
                     continue;
                 }
@@ -150,6 +165,7 @@ public class Db2StreamingChangeEventSource
                 if (currentMaxLsn.equals(lastProcessedPosition.getCommitLsn())
                         && shouldIncreaseFromLsn) {
                     LOGGER.debug("No change in the database");
+                    handlePause(context);
                     metronome.pause();
                     continue;
                 }
@@ -169,7 +185,7 @@ public class Db2StreamingChangeEventSource
                     final Db2ChangeTable[] tables = getCdcTablesToQuery(partition, offsetContext);
                     tablesSlot.set(tables);
                     for (Db2ChangeTable table : tables) {
-                        if (table.getStartLsn().isBetween(fromLsn, currentMaxLsn)) {
+                        if (table.getStartLsn().isBetween(fromLsn, currentMaxLsn.increment())) {
                             LOGGER.info("Schema will be changed for {}", table);
                             schemaChangeCheckpoints.add(table);
                         }
@@ -252,6 +268,17 @@ public class Db2StreamingChangeEventSource
                                         tableWithSmallestLsn.next();
                                         continue;
                                     }
+                                    if (connectorConfig.isZStopLsnIgnore()) {
+                                        LOGGER.trace(
+                                                "{} setting true. Setting the stop LSN as null instead of {}",
+                                                Db2ConnectorConfig.Z_STOP_LSN_IGNORE.name(),
+                                                tableWithSmallestLsn.getChangeTable().getStopLsn());
+                                        tableWithSmallestLsn.getChangeTable().setStopLsn(Lsn.NULL);
+                                        LOGGER.trace(
+                                                "{} setting true. The stop LSN is now {}",
+                                                Db2ConnectorConfig.Z_STOP_LSN_IGNORE.name(),
+                                                tableWithSmallestLsn.getChangeTable().getStopLsn());
+                                    }
                                     if (tableWithSmallestLsn
                                                     .getChangeTable()
                                                     .getStopLsn()
@@ -292,7 +319,7 @@ public class Db2StreamingChangeEventSource
                                                     .getChangeTable()
                                                     .getSourceTableId();
                                     final int operation = tableWithSmallestLsn.getOperation();
-                                    final Object[] data = tableWithSmallestLsn.getData();
+                                    Object[] data = tableWithSmallestLsn.getData();
 
                                     // UPDATE consists of two consecutive events, first event
                                     // contains
@@ -313,10 +340,24 @@ public class Db2StreamingChangeEventSource
                                         }
                                         eventCount = 2;
                                     }
-                                    final Object[] dataNext =
-                                            (operation == Db2ChangeRecordEmitter.OP_UPDATE_BEFORE)
-                                                    ? tableWithSmallestLsn.getData()
-                                                    : null;
+                                    Object[] dataNext = null;
+                                    if (operation == Db2ChangeRecordEmitter.OP_UPDATE_BEFORE) {
+                                        dataNext = tableWithSmallestLsn.getData();
+                                    }
+                                    // Specifically handle that updates in Z are single-record after
+                                    // state logs
+                                    else if (operation == Db2ChangeRecordEmitter.OP_UPDATE_SINGLE) {
+                                        if (connectorConfig.getDb2Platform()
+                                                == Db2ConnectorConfig.Db2Platform.Z) {
+                                            dataNext = tableWithSmallestLsn.getData();
+                                            data = null;
+                                        } else {
+                                            LOGGER.warn(
+                                                    "Unexpected event type {} for table {}. The event will not be properly initialized.",
+                                                    operation,
+                                                    tableId);
+                                        }
+                                    }
 
                                     offsetContext.setChangePosition(
                                             tableWithSmallestLsn.getChangePosition(), eventCount);
@@ -338,22 +379,40 @@ public class Db2StreamingChangeEventSource
                                                     operation,
                                                     data,
                                                     dataNext,
-                                                    clock));
+                                                    clock,
+                                                    connectorConfig));
                                     tableWithSmallestLsn.next();
                                 }
                             });
                     lastProcessedPosition = TxLogPosition.valueOf(currentMaxLsn);
                     // Terminate the transaction otherwise CDC could not be disabled for tables
                     dataConnection.rollback();
-                    // Determine whether to continue streaming in db2 cdc snapshot phase
+                    // FLINK CDC PATCH: determine whether to stop a bounded (backfill) stream read
+                    // once its ending LSN has been reached.
                     afterHandleLsn(partition, currentMaxLsn);
                 } catch (SQLException e) {
                     tablesSlot.set(processErrorFromChangeTableQuery(e, tablesSlot.get()));
                 }
+
+                handlePause(context);
             }
         } catch (Exception e) {
             errorHandler.setProducerThrowable(e);
         }
+    }
+
+    private void handlePause(final ChangeEventSourceContext context) throws Exception {
+        if (context.isPaused()) {
+            LOGGER.info("Streaming will now pause");
+            context.streamingPaused();
+            context.waitSnapshotCompletion();
+            LOGGER.info("Streaming resumed");
+        }
+    }
+
+    @Override
+    public Db2OffsetContext getOffsetContext() {
+        return effectiveOffsetContext;
     }
 
     private void migrateTable(
@@ -363,15 +422,21 @@ public class Db2StreamingChangeEventSource
             throws InterruptedException, SQLException {
         final Db2ChangeTable newTable = schemaChangeCheckpoints.poll();
         LOGGER.info("Migrating schema to {}", newTable);
+        Table tableSchema = metadataConnection.getTableSchemaFromTable(newTable);
+        offsetContext.event(newTable.getSourceTableId(), Instant.now());
         dispatcher.dispatchSchemaChangeEvent(
                 partition,
+                offsetContext,
                 newTable.getSourceTableId(),
                 new Db2SchemaChangeEventEmitter(
                         partition,
                         offsetContext,
                         newTable,
-                        metadataConnection.getTableSchemaFromTable(newTable),
+                        tableSchema,
+                        schema,
                         SchemaChangeEventType.ALTER));
+
+        newTable.setSourceTable(tableSchema);
     }
 
     private Db2ChangeTable[] processErrorFromChangeTableQuery(
@@ -450,12 +515,14 @@ public class Db2StreamingChangeEventSource
                 // obtained from change table
                 dispatcher.dispatchSchemaChangeEvent(
                         partition,
+                        offsetContext,
                         currentTable.getSourceTableId(),
                         new Db2SchemaChangeEventEmitter(
                                 partition,
                                 offsetContext,
                                 currentTable,
                                 dataConnection.getTableSchemaFromTable(currentTable),
+                                schema,
                                 SchemaChangeEventType.CREATE));
             }
             tables.add(currentTable);
@@ -475,9 +542,16 @@ public class Db2StreamingChangeEventSource
      */
     private static class ChangeTablePointer
             extends ChangeTableResultSet<Db2ChangeTable, TxLogPosition> {
+        private final ResultSet resultSet;
 
-        public ChangeTablePointer(Db2ChangeTable changeTable, ResultSet resultSet) {
-            super(changeTable, resultSet, COL_DATA);
+        ChangeTablePointer(Db2ChangeTable changeTable, ResultSet resultSet) {
+            super(changeTable, COL_DATA, 0);
+            this.resultSet = resultSet;
+        }
+
+        @Override
+        protected ResultSet getNextResultSet(TxLogPosition txLogPosition) throws SQLException {
+            return resultSet;
         }
 
         @Override
@@ -495,7 +569,10 @@ public class Db2StreamingChangeEventSource
         }
     }
 
-    /** expose control to the user to stop the connector. */
+    /**
+     * FLINK CDC PATCH: extension point exposing control to the caller so that a bounded (backfill)
+     * stream read can be stopped once its ending LSN has been reached.
+     */
     protected void afterHandleLsn(Db2Partition partition, Lsn toLsn) {
         // do nothing
     }

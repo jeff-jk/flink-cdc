@@ -173,12 +173,12 @@ public class MySqlSource {
             // connectors,
             // since it is used as a prefix for all Kafka topic names emanating from this connector.
             // Only alphanumeric characters and underscores should be used.
-            props.setProperty("database.server.name", DATABASE_SERVER_NAME);
+            props.setProperty("topic.prefix", DATABASE_SERVER_NAME);
             props.setProperty("database.hostname", checkNotNull(hostname));
             props.setProperty("database.user", checkNotNull(username));
             props.setProperty("database.password", checkNotNull(password));
             props.setProperty("database.port", String.valueOf(port));
-            props.setProperty("database.history.skip.unparseable.ddl", String.valueOf(true));
+            props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
             // debezium use "long" mode to handle unsigned bigint by default,
             // but it'll cause lose of precise when the value is larger than 2^63,
             // so use "precise" mode to avoid it.
@@ -186,6 +186,16 @@ public class MySqlSource {
 
             if (serverId != null) {
                 props.setProperty("database.server.id", String.valueOf(serverId));
+            } else {
+                // Debezium 3.x removed the random default of 'database.server.id'.
+                int lowestServerId = 5400;
+                int highestServerId = 6400;
+                props.setProperty(
+                        "database.server.id",
+                        String.valueOf(
+                                lowestServerId
+                                        + new java.util.Random()
+                                                .nextInt(highestServerId - lowestServerId)));
             }
             if (databaseList != null) {
                 props.setProperty("database.include.list", String.join(",", databaseList));
@@ -194,7 +204,7 @@ public class MySqlSource {
                 props.setProperty("table.include.list", String.join(",", tableList));
             }
             if (serverTimeZone != null) {
-                props.setProperty("database.serverTimezone", serverTimeZone);
+                props.setProperty("database.connectionTimeZone", serverTimeZone);
             }
 
             DebeziumOffset specificOffset = null;
@@ -204,18 +214,37 @@ public class MySqlSource {
                     break;
 
                 case EARLIEST_OFFSET:
-                    props.setProperty("snapshot.mode", "never");
-                    break;
+                    // Debezium 3.x removed 'never', which is what this mode was built on: 'never'
+                    // skipped the snapshot AND started from the earliest retained binlog. Its
+                    // successor 'no_data' is the rename of 'schema_only', which starts from the
+                    // CURRENT binlog position -- so mapping this mode onto it would silently make
+                    // earliest-offset behave as latest-offset and drop every event between the
+                    // oldest retained binlog and job start, with no error and no log line.
+                    //
+                    // Failing is strictly better than silently losing data on a deprecated path.
+                    // MySqlSourceBuilder (the incremental source) implements this mode correctly:
+                    // it never sets snapshot.mode and resolves the real position through
+                    // BinlogOffsetUtils#initializeEffectiveOffset.
+                    throw new UnsupportedOperationException(
+                            "scan.startup.mode = 'earliest-offset' is no longer supported by the "
+                                    + "deprecated MySqlSource. Debezium 3.x removed the "
+                                    + "'snapshot.mode = never' this mode was implemented with, and "
+                                    + "its replacement starts from the current binlog position, "
+                                    + "which would silently skip every change before job start. "
+                                    + "Please use MySqlSource.builder() from "
+                                    + "org.apache.flink.cdc.connectors.mysql.source instead.");
 
                 case LATEST_OFFSET:
-                    props.setProperty("snapshot.mode", "schema_only");
+                    // 'schema_only' was renamed to 'no_data' in Debezium 2.x/3.x.
+                    props.setProperty("snapshot.mode", "no_data");
                     break;
 
                 case SPECIFIC_OFFSETS:
                     // if binlog offset is specified, 'snapshot.mode=schema_only_recovery' must
                     // be configured. It only snapshots the schemas, not the data,
                     // and continue binlog reading from the specified offset
-                    props.setProperty("snapshot.mode", "schema_only_recovery");
+                    // 'schema_only_recovery' was renamed to 'recovery' in Debezium 2.x/3.x.
+                    props.setProperty("snapshot.mode", "recovery");
 
                     specificOffset = new DebeziumOffset();
                     Map<String, String> sourcePartition = new HashMap<>();
@@ -229,13 +258,21 @@ public class MySqlSource {
                     break;
 
                 case TIMESTAMP:
-                    checkNotNull(deserializer);
-                    props.setProperty("snapshot.mode", "never");
-                    deserializer =
-                            new SeekBinlogToTimestampFilter<>(
-                                    startupOptions.binlogOffset.getTimestampSec() * 1000,
-                                    deserializer);
-                    break;
+                    // Same root cause as EARLIEST_OFFSET, with a worse symptom. This mode is
+                    // implemented as a FILTER (SeekBinlogToTimestampFilter drops records until
+                    // source.ts_ms reaches the requested instant), which only works when the stream
+                    // begins before that instant. Under 'no_data' the stream begins at the current
+                    // binlog position, so every event already satisfies the predicate, the filter
+                    // never filters, and the mode degenerates to latest-offset -- the window the
+                    // user asked for is dropped silently.
+                    throw new UnsupportedOperationException(
+                            "scan.startup.mode = 'timestamp' is no longer supported by the "
+                                    + "deprecated MySqlSource. Debezium 3.x removed the "
+                                    + "'snapshot.mode = never' this mode was implemented with, so "
+                                    + "the stream would start at the current binlog position and "
+                                    + "the timestamp filter would silently pass everything "
+                                    + "through. Please use MySqlSource.builder() from "
+                                    + "org.apache.flink.cdc.connectors.mysql.source instead.");
 
                 default:
                     throw new UnsupportedOperationException();

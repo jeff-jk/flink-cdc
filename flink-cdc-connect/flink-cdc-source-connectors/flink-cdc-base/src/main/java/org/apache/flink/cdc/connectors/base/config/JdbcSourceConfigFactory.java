@@ -22,6 +22,7 @@ import org.apache.flink.cdc.connectors.base.config.SourceConfig.Factory;
 import org.apache.flink.cdc.connectors.base.options.JdbcSourceOptions;
 import org.apache.flink.cdc.connectors.base.options.SourceOptions;
 import org.apache.flink.cdc.connectors.base.options.StartupOptions;
+import org.apache.flink.cdc.debezium.utils.DebeziumPropertiesValidator;
 
 import java.time.Duration;
 import java.util.Arrays;
@@ -190,6 +191,8 @@ public abstract class JdbcSourceConfigFactory implements Factory<JdbcSourceConfi
 
     /** The Debezium connector properties. For example, "snapshot.mode". */
     public JdbcSourceConfigFactory debeziumProperties(Properties properties) {
+        // fail fast on properties that Debezium 3.x would silently ignore or reinterpret
+        DebeziumPropertiesValidator.validate(properties);
         this.dbzProperties = properties;
         return this;
     }

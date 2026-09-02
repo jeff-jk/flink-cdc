@@ -17,6 +17,7 @@
 
 package org.apache.flink.cdc.connectors.vitess;
 
+import org.apache.flink.cdc.common.annotation.VisibleForTesting;
 import org.apache.flink.cdc.connectors.vitess.config.SchemaAdjustmentMode;
 import org.apache.flink.cdc.connectors.vitess.config.TabletType;
 import org.apache.flink.cdc.debezium.DebeziumDeserializationSchema;
@@ -254,8 +255,26 @@ public class VitessSource {
         }
 
         public DebeziumSourceFunction<T> build() {
+            Properties props = buildDebeziumProperties();
+            return new DebeziumSourceFunction<>(
+                    deserializer, props, null, new VitessValidator(props));
+        }
+
+        /**
+         * Assembles the Debezium connector properties for this builder. Extracted from {@link
+         * #build()} so that the property names can be asserted against {@link
+         * io.debezium.connector.vitess.VitessConnectorConfig} without starting a Vitess cluster —
+         * they are plain strings, so a rename on the Debezium side cannot fail the compiler.
+         */
+        @VisibleForTesting
+        Properties buildDebeziumProperties() {
             Properties props = new Properties();
             props.setProperty("connector.class", VitessConnector.class.getCanonicalName());
+            // Inert, and left alone deliberately: "plugin.name" is a Postgres logical-decoding
+            // option and is not in the Vitess ConfigDef of either 1.9.8 or 3.6.1, so Debezium
+            // ignores it. Also pre-existing. Dropping it would make Builder#decodingPluginName a
+            // no-op setter with no effect to remove, which is a public-API change and belongs in
+            // its own change rather than in a Debezium upgrade.
             props.setProperty("plugin.name", pluginName);
             props.setProperty("name", name);
             // hard code server name, because we don't need to distinguish it, docs:
@@ -263,17 +282,26 @@ public class VitessSource {
             // Vtgate server/cluster being monitored. The logical name should be unique across
             // all other connectors, since it is used as a prefix for all Kafka topic names coming
             // from this connector. Only alphanumeric characters and underscores should be used.
-            props.setProperty("database.server.name", "vitess_cdc_source");
+            // Debezium 3.x renamed "database.server.name" to "topic.prefix"; the value is kept
+            // identical so that the persisted offset partition ({"server": <logical name>}) and
+            // the emitted records' source.name stay the same across the upgrade.
+            props.setProperty("topic.prefix", "vitess_cdc_source");
             props.setProperty("database.hostname", checkNotNull(hostname));
             props.setProperty("database.port", String.valueOf(port));
             props.setProperty("vitess.keyspace", checkNotNull(keyspace));
             props.setProperty("vitess.tablet.type", tabletType.name());
 
+            // VitessConnectorConfig.VTGATE_USER / VTGATE_PASSWORD are named "database.user" and
+            // "database.password" -- Field.create("database." + JdbcConfiguration.USER) in 1.9.8,
+            // and still those names in 3.6.1. The "vitess." prefix these used to carry is in
+            // neither connector's ConfigDef, so the credentials were silently discarded and
+            // VitessReplicationConnection saw a null username. Pre-existing on release-3.6.0, not
+            // introduced by the Debezium upgrade.
             if (username != null) {
-                props.setProperty("vitess.database.user", username);
+                props.setProperty("database.user", username);
             }
             if (password != null) {
-                props.setProperty("vitess.database.password", password);
+                props.setProperty("database.password", password);
             }
 
             if (shard != null) {
@@ -311,8 +339,7 @@ public class VitessSource {
                 dbzProperties.forEach(props::put);
             }
 
-            return new DebeziumSourceFunction<>(
-                    deserializer, props, null, new VitessValidator(props));
+            return props;
         }
     }
 }

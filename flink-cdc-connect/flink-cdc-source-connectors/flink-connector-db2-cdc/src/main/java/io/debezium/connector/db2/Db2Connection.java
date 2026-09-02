@@ -7,33 +7,55 @@
 package io.debezium.connector.db2;
 
 import com.ibm.db2.jcc.DB2Driver;
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
+import io.debezium.connector.db2.platform.Db2PlatformAdapter;
 import io.debezium.jdbc.JdbcConfiguration;
 import io.debezium.jdbc.JdbcConnection;
+import io.debezium.pipeline.spi.OffsetContext;
+import io.debezium.pipeline.spi.Partition;
 import io.debezium.relational.Column;
 import io.debezium.relational.ColumnEditor;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.util.BoundedConcurrentHashMap;
 import io.debezium.util.Collect;
+import io.debezium.util.Metronome;
+import org.apache.kafka.connect.errors.ConnectException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.sql.DatabaseMetaData;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
- * Copied from Debezium 1.9.8.Final. {@link JdbcConnection} extension to be used with IBM Db2
+ * Copied from Debezium project (v3.6.1.Final) so that Flink CDC can keep Db2 {@link TableId}s
+ * qualified with the real database name as their catalog. Vanilla Debezium 3.x builds Db2 table ids
+ * with a {@code null} catalog ({@code Db2Connection#createTableId}) and reads change tables with an
+ * empty catalog, while Flink CDC's table discovery ({@code
+ * org.apache.flink.cdc.connectors.db2.source.utils.Db2ConnectionUtils#listTables}) uses {@code
+ * getRealDatabaseName()}. Without the patches below the two sets of ids do not match and schema
+ * lookups fail. The JDBC metadata calls are additionally issued with a {@code null} catalog,
+ * because the Db2 driver returns no rows when a catalog is supplied.
+ *
+ * <p>Flink CDC patches: {@code createTableId}, {@code resolveCatalogName}, {@code readTableNames},
+ * {@code readPrimaryKeyNames}, {@code readTableUniqueIndices} and the change-table catalog in
+ * {@code listOfChangeTables}.
+ *
+ * <p>{@link JdbcConnection} extension to be used with IBM Db2
  *
  * @author Horia Chiorean (hchiorea@redhat.com), Jiri Pechanec, Peter Urbanetz
  */
@@ -44,47 +66,12 @@ public class Db2Connection extends JdbcConnection {
 
     private static Logger LOGGER = LoggerFactory.getLogger(Db2Connection.class);
 
-    private static final String CDC_SCHEMA = "ASNCDC";
-
     private static final String STATEMENTS_PLACEHOLDER = "#";
-    private static final String GET_MAX_LSN =
-            "SELECT max(t.SYNCHPOINT) FROM ( SELECT CD_NEW_SYNCHPOINT AS SYNCHPOINT FROM "
-                    + CDC_SCHEMA
-                    + ".IBMSNAP_REGISTER UNION ALL SELECT SYNCHPOINT AS SYNCHPOINT FROM "
-                    + CDC_SCHEMA
-                    + ".IBMSNAP_REGISTER) t";
 
     private static final String LOCK_TABLE = "SELECT * FROM # WITH CS"; // DB2
 
     private static final String LSN_TO_TIMESTAMP =
             "SELECT CURRENT TIMEstamp FROM sysibm.sysdummy1  WHERE ? > X'00000000000000000000000000000000'";
-
-    private static final String GET_ALL_CHANGES_FOR_TABLE =
-            "SELECT "
-                    + "CASE "
-                    + "WHEN IBMSNAP_OPERATION = 'D' AND (LEAD(cdc.IBMSNAP_OPERATION,1,'X') OVER (PARTITION BY cdc.IBMSNAP_COMMITSEQ ORDER BY cdc.IBMSNAP_INTENTSEQ)) ='I' THEN 3 "
-                    + "WHEN IBMSNAP_OPERATION = 'I' AND (LAG(cdc.IBMSNAP_OPERATION,1,'X') OVER (PARTITION BY cdc.IBMSNAP_COMMITSEQ ORDER BY cdc.IBMSNAP_INTENTSEQ)) ='D' THEN 4 "
-                    + "WHEN IBMSNAP_OPERATION = 'D' THEN 1 "
-                    + "WHEN IBMSNAP_OPERATION = 'I' THEN 2 "
-                    + "END "
-                    + "OPCODE,"
-                    + "cdc.* "
-                    + "FROM ASNCDC.# cdc WHERE   IBMSNAP_COMMITSEQ >= ? AND IBMSNAP_COMMITSEQ <= ? "
-                    + "order by IBMSNAP_COMMITSEQ, IBMSNAP_INTENTSEQ";
-
-    private static final String GET_LIST_OF_CDC_ENABLED_TABLES =
-            "select r.SOURCE_OWNER, r.SOURCE_TABLE, r.CD_OWNER, r.CD_TABLE, r.CD_NEW_SYNCHPOINT, r.CD_OLD_SYNCHPOINT, t.TBSPACEID, t.TABLEID , CAST((t.TBSPACEID * 65536 +  t.TABLEID )AS INTEGER )from "
-                    + CDC_SCHEMA
-                    + ".IBMSNAP_REGISTER r left JOIN SYSCAT.TABLES t ON r.SOURCE_OWNER  = t.TABSCHEMA AND r.SOURCE_TABLE = t.TABNAME  WHERE r.SOURCE_OWNER <> ''";
-
-    // No new Tabels 1=0
-    private static final String GET_LIST_OF_NEW_CDC_ENABLED_TABLES =
-            "select CAST((t.TBSPACEID * 65536 +  t.TABLEID )AS INTEGER ) AS OBJECTID, "
-                    + "       CD_OWNER CONCAT '.' CONCAT CD_TABLE, "
-                    + "       CD_NEW_SYNCHPOINT, "
-                    + "       CD_OLD_SYNCHPOINT "
-                    + "from ASNCDC.IBMSNAP_REGISTER  r left JOIN SYSCAT.TABLES t ON r.SOURCE_OWNER  = t.TABSCHEMA AND r.SOURCE_TABLE = t.TABNAME "
-                    + "WHERE r.SOURCE_OWNER <> '' AND 1=0 AND CD_NEW_SYNCHPOINT > ? AND CD_OLD_SYNCHPOINT < ? ";
 
     private static final String GET_LIST_OF_KEY_COLUMNS =
             "SELECT "
@@ -123,15 +110,24 @@ public class Db2Connection extends JdbcConnection {
 
     private final BoundedConcurrentHashMap<Lsn, Instant> lsnToInstantCache;
 
+    private final Db2ConnectorConfig connectorConfig;
+    private final Db2PlatformAdapter platform;
+
+    final Metronome metronomeForNullLsn =
+            Metronome.sleeper(Duration.ofMillis(500), () -> System.currentTimeMillis());
+
     /**
      * Creates a new connection using the supplied configuration.
      *
      * @param config {@link Configuration} instance, may not be null.
      */
-    public Db2Connection(JdbcConfiguration config) {
-        super(config, FACTORY, QUOTED_CHARACTER, QUOTED_CHARACTER);
+    public Db2Connection(Db2ConnectorConfig config) {
+        super(config.getJdbcConfig(), FACTORY, QUOTED_CHARACTER, QUOTED_CHARACTER);
+
+        connectorConfig = config;
         lsnToInstantCache = new BoundedConcurrentHashMap<>(100);
         realDatabaseName = retrieveRealDatabaseName();
+        platform = connectorConfig.getDb2Platform().createAdapter(connectorConfig);
     }
 
     /**
@@ -139,7 +135,7 @@ public class Db2Connection extends JdbcConnection {
      */
     public Lsn getMaxLsn() throws SQLException {
         return queryAndMap(
-                GET_MAX_LSN,
+                platform.getMaxLsnQuery(),
                 singleResultMapper(
                         rs -> {
                             final Lsn ret = Lsn.valueOf(rs.getBytes(1));
@@ -147,6 +143,69 @@ public class Db2Connection extends JdbcConnection {
                             return ret;
                         },
                         "Maximum LSN query must return exactly one value"));
+    }
+
+    public Lsn getMaxLsnForTimespan(final Lsn startLsn) throws SQLException, InterruptedException {
+        final Lsn maxLsn = getMaxLsn();
+        if (!startLsn.isAvailable()) {
+            return maxLsn; // CDC agent must just be starting if there are no changes.
+        }
+        if (maxLsn.compareTo(startLsn) <= 0) {
+            return maxLsn;
+        }
+        Lsn intervalEndLsn = null;
+        int timespanMultiplier = 1;
+        while (true) {
+            intervalEndLsn = getMaxLsnForTimespan(startLsn, timespanMultiplier);
+            if (intervalEndLsn != Lsn.NULL) {
+                if (maxLsn.compareTo(intervalEndLsn)
+                        >= 0) { // If we've gone past the maxLsn, just return that
+                    return maxLsn;
+                } else {
+                    return intervalEndLsn;
+                }
+            }
+            metronomeForNullLsn.pause();
+            timespanMultiplier++;
+        }
+    }
+
+    /**
+     * @return the current largest log sequence number
+     */
+    private Lsn getMaxLsnForTimespan(final Lsn startLsn, int timespanMultiplier)
+            throws SQLException {
+        Lsn endLsnForStreaming =
+                prepareQueryAndMap(
+                        platform.getEndLsnForSecondsFromLsnQuery(),
+                        statement -> {
+                            statement.setBytes(1, startLsn.getBinary());
+                            statement.setInt(
+                                    2,
+                                    (connectorConfig.getStreamingQueryTimespanSeconds()
+                                            * timespanMultiplier));
+                            statement.setBytes(3, startLsn.getBinary());
+                            statement.setBytes(4, startLsn.getBinary());
+                        },
+                        rs -> {
+                            if (rs.next() == false) {
+                                LOGGER.warn(
+                                        "No end LSN found for streaming in {} seconds from {}",
+                                        connectorConfig.getStreamingQueryTimespanSeconds()
+                                                * timespanMultiplier,
+                                        startLsn);
+                                return Lsn.NULL;
+                            } else {
+                                Timestamp ts = rs.getTimestamp(1);
+                                byte[] bytesLsn = rs.getBytes(2);
+                                LOGGER.info(
+                                        "End LSN representing timestamp {} for streaming is {}",
+                                        ts,
+                                        bytesLsn);
+                                return Lsn.valueOf(bytesLsn);
+                            }
+                        });
+        return endLsnForStreaming;
     }
 
     /**
@@ -162,7 +221,8 @@ public class Db2Connection extends JdbcConnection {
             TableId tableId, Lsn fromLsn, Lsn toLsn, ResultSetConsumer consumer)
             throws SQLException {
         final String query =
-                GET_ALL_CHANGES_FOR_TABLE.replace(STATEMENTS_PLACEHOLDER, cdcNameForTable(tableId));
+                platform.getAllChangesForTableQuery()
+                        .replace(STATEMENTS_PLACEHOLDER, cdcNameForTable(tableId));
         prepareQuery(
                 query,
                 statement -> {
@@ -193,8 +253,8 @@ public class Db2Connection extends JdbcConnection {
         int idx = 0;
         for (Db2ChangeTable changeTable : changeTables) {
             final String query =
-                    GET_ALL_CHANGES_FOR_TABLE.replace(
-                            STATEMENTS_PLACEHOLDER, changeTable.getCaptureInstance());
+                    platform.getAllChangesForTableQuery()
+                            .replace(STATEMENTS_PLACEHOLDER, changeTable.getCaptureInstance());
             queries[idx] = query;
             // If the table was added in the middle of queried buffer we need
             // to adjust from to the first LSN available
@@ -263,10 +323,10 @@ public class Db2Connection extends JdbcConnection {
     }
 
     @Override
-    public Optional<Timestamp> getCurrentTimestamp() throws SQLException {
+    public Optional<Instant> getCurrentTimestamp() throws SQLException {
         return queryAndMap(
                 "SELECT CURRENT_TIMESTAMP result FROM sysibm.sysdummy1",
-                rs -> rs.next() ? Optional.of(rs.getTimestamp(1)) : Optional.empty());
+                rs -> rs.next() ? Optional.of(rs.getTimestamp(1).toInstant()) : Optional.empty());
     }
 
     /**
@@ -309,10 +369,9 @@ public class Db2Connection extends JdbcConnection {
     }
 
     public Set<Db2ChangeTable> listOfChangeTables() throws SQLException {
-        final String query = GET_LIST_OF_CDC_ENABLED_TABLES;
 
         return queryAndMap(
-                query,
+                platform.getListOfCdcEnabledTablesQuery(),
                 rs -> {
                     final Set<Db2ChangeTable> changeTables = new HashSet<>();
                     while (rs.next()) {
@@ -325,22 +384,25 @@ public class Db2Connection extends JdbcConnection {
                          */
                         changeTables.add(
                                 new Db2ChangeTable(
+                                        // FLINK CDC PATCH: qualify the source table with the real
+                                        // database name so the ids match Flink CDC's table
+                                        // discovery.
                                         new TableId(
                                                 realDatabaseName, rs.getString(1), rs.getString(2)),
                                         rs.getString(4),
                                         rs.getInt(9),
                                         Lsn.valueOf(rs.getBytes(5)),
-                                        Lsn.valueOf(rs.getBytes(6))));
+                                        Lsn.valueOf(rs.getBytes(6)),
+                                        connectorConfig.getCdcChangeTablesSchema()));
                     }
                     return changeTables;
                 });
     }
 
     public Set<Db2ChangeTable> listOfNewChangeTables(Lsn fromLsn, Lsn toLsn) throws SQLException {
-        final String query = GET_LIST_OF_NEW_CDC_ENABLED_TABLES;
 
         return prepareQueryAndMap(
-                query,
+                platform.getListOfNewCdcEnabledTablesQuery(),
                 ps -> {
                     ps.setBytes(1, fromLsn.getBinary());
                     ps.setBytes(2, toLsn.getBinary());
@@ -353,7 +415,8 @@ public class Db2Connection extends JdbcConnection {
                                         rs.getString(2),
                                         rs.getInt(1),
                                         Lsn.valueOf(rs.getBytes(3)),
-                                        Lsn.valueOf(rs.getBytes(4))));
+                                        Lsn.valueOf(rs.getBytes(4)),
+                                        connectorConfig.getCdcChangeTablesSchema()));
                     }
                     return changeTables;
                 });
@@ -470,19 +533,224 @@ public class Db2Connection extends JdbcConnection {
     }
 
     @Override
+    public Optional<Boolean> nullsSortLast() {
+        // "The null value is higher than all other values"
+        // https://www.ibm.com/docs/en/db2/11.5?topic=subselect-order-by-clause
+        return Optional.of(true);
+    }
+
+    @Override
     public String quotedTableIdString(TableId tableId) {
         StringBuilder quoted = new StringBuilder();
+
+        if (tableId.catalog() != null && !tableId.catalog().isEmpty()) {
+            quoted.append(Db2ObjectNameQuoter.quoteNameIfNecessary(tableId.catalog())).append(".");
+        }
+
         if (tableId.schema() != null && !tableId.schema().isEmpty()) {
             quoted.append(Db2ObjectNameQuoter.quoteNameIfNecessary(tableId.schema())).append(".");
         }
+
         quoted.append(Db2ObjectNameQuoter.quoteNameIfNecessary(tableId.table()));
         return quoted.toString();
     }
 
+    @Override
+    public JdbcConnection prepareQuery(
+            String[] multiQuery,
+            StatementPreparer[] preparers,
+            BlockingMultiResultSetConsumer resultConsumer)
+            throws SQLException, InterruptedException {
+        final ResultSet[] resultSets = new ResultSet[multiQuery.length];
+        final PreparedStatement[] preparedStatements = new PreparedStatement[multiQuery.length];
+
+        try {
+            for (int i = 0; i < multiQuery.length; i++) {
+                final String query = multiQuery[i];
+                if (LOGGER.isTraceEnabled()) {
+                    LOGGER.trace("running '{}'", query);
+                }
+                // Purposely create the statement this way
+                final PreparedStatement statement = createPreparedStatement(query);
+                preparedStatements[i] = statement;
+                preparers[i].accept(statement);
+                resultSets[i] = statement.executeQuery();
+            }
+            if (resultConsumer != null) {
+                resultConsumer.accept(resultSets);
+            }
+        } finally {
+            for (ResultSet rs : resultSets) {
+                if (rs != null) {
+                    try {
+                        rs.close();
+                    } catch (Exception ei) {
+                    }
+                }
+            }
+            // Db2 requires closing prepared statements to avoid caching result-set column
+            // structures
+            for (PreparedStatement ps : preparedStatements) {
+                closePreparedStatement(ps);
+            }
+        }
+        return this;
+    }
+
+    @Override
+    public JdbcConnection prepareQueryWithBlockingConsumer(
+            String preparedQueryString,
+            StatementPreparer preparer,
+            BlockingResultSetConsumer resultConsumer)
+            throws SQLException, InterruptedException {
+        // Db2 requires closing prepared statements to avoid caching result-set column structures
+        try (PreparedStatement statement = createPreparedStatement(preparedQueryString)) {
+            preparer.accept(statement);
+            try (ResultSet resultSet = statement.executeQuery(); ) {
+                if (resultConsumer != null) {
+                    resultConsumer.accept(resultSet);
+                }
+            }
+        }
+        return this;
+    }
+
+    @Override
+    public JdbcConnection prepareQuery(String preparedQueryString) throws SQLException {
+        // Db2 requires closing prepared statements to avoid caching result-set column structures
+        try (PreparedStatement statement = createPreparedStatement(preparedQueryString)) {
+            statement.executeQuery();
+        }
+        return this;
+    }
+
+    @Override
+    public JdbcConnection prepareQuery(
+            String preparedQueryString,
+            StatementPreparer preparer,
+            ResultSetConsumer resultConsumer)
+            throws SQLException {
+        // Db2 requires closing prepared statements to avoid caching result-set column structures
+        try (PreparedStatement statement = createPreparedStatement(preparedQueryString)) {
+            preparer.accept(statement);
+            try (ResultSet resultSet = statement.executeQuery(); ) {
+                if (resultConsumer != null) {
+                    resultConsumer.accept(resultSet);
+                }
+            }
+        }
+        return this;
+    }
+
+    @Override
+    public <T> T prepareQueryAndMap(
+            String preparedQueryString, StatementPreparer preparer, ResultSetMapper<T> mapper)
+            throws SQLException {
+        Objects.requireNonNull(mapper, "Mapper must be provided");
+        // Db2 requires closing prepared statements to avoid caching result-set column structures
+        try (PreparedStatement statement = createPreparedStatement(preparedQueryString)) {
+            preparer.accept(statement);
+            try (ResultSet resultSet = statement.executeQuery(); ) {
+                return mapper.apply(resultSet);
+            }
+        }
+    }
+
+    @Override
+    public JdbcConnection prepareUpdate(String stmt, StatementPreparer preparer)
+            throws SQLException {
+        // Db2 requires closing prepared statements to avoid caching result-set column structures
+        try (PreparedStatement statement = createPreparedStatement(stmt)) {
+            if (preparer != null) {
+                preparer.accept(statement);
+            }
+            LOGGER.trace("Executing statement '{}'", stmt);
+            statement.execute();
+        }
+        return this;
+    }
+
+    @Override
+    public JdbcConnection prepareQuery(
+            String preparedQueryString,
+            List<?> parameters,
+            ParameterResultSetConsumer resultConsumer)
+            throws SQLException {
+        // Db2 requires closing prepared statements to avoid caching result-set column structures
+        try (PreparedStatement statement = createPreparedStatement(preparedQueryString)) {
+            int index = 1;
+            for (final Object parameter : parameters) {
+                statement.setObject(index++, parameter);
+            }
+            try (ResultSet resultSet = statement.executeQuery()) {
+                if (resultConsumer != null) {
+                    resultConsumer.accept(parameters, resultSet);
+                }
+            }
+        }
+        return this;
+    }
+
+    @Override
+    public TableId createTableId(String databaseName, String schemaName, String tableName) {
+        // FLINK CDC PATCH: vanilla Debezium 3.x drops the catalog here; Flink CDC identifies Db2
+        // tables by <realDatabaseName>.<schema>.<table>.
+        return new TableId(realDatabaseName, schemaName, tableName);
+    }
+
+    public boolean validateLogPosition(
+            Partition partition, OffsetContext offset, CommonConnectorConfig config) {
+        // In DBZ-9118 we introduced a change in the offset position validation where Debezium
+        // throws
+        // an exception if the validation fails. However, the use of IBMSNAP_CAPMON is not always a
+        // reliable source for validating the offset position if the table has no entries, as is the
+        // case with new deployments. For now, Debezium will skip offset position validation and
+        // returns that the position is valid without any explicit check.
+        //
+        // See https://issues.redhat.com/browse/DBZ-9471
+        LOGGER.info("Offset position validation skipped.");
+        return true;
+    }
+
+    public <T> T singleOptionalValue(String query, ResultSetExtractor<T> extractor)
+            throws SQLException {
+        return queryAndMap(query, rs -> rs.next() ? extractor.apply(rs) : null);
+    }
+
+    private PreparedStatement createPreparedStatement(String query) {
+        try {
+            LOGGER.trace("Creating prepared statement '{}'", query);
+            return connection().prepareStatement(query);
+        } catch (SQLException e) {
+            throw new ConnectException(e);
+        }
+    }
+
+    private void closePreparedStatement(PreparedStatement statement) {
+        if (statement != null) {
+            try {
+                statement.close();
+            } catch (SQLException e) {
+                // ignored
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------------------------
+    // FLINK CDC PATCHES
+    // ------------------------------------------------------------------------------------------
+
+    /** Always report the real database name as the catalog of a Db2 table. */
+    @Override
     protected String resolveCatalogName(String catalogName) {
         return realDatabaseName;
     }
 
+    /**
+     * Same as {@link JdbcConnection#readPrimaryKeyNames(DatabaseMetaData, TableId)} but passes a
+     * {@code null} catalog: the Db2 JDBC driver returns no rows when the catalog is set.
+     */
+    @Override
     public List<String> readPrimaryKeyNames(DatabaseMetaData metadata, TableId id)
             throws SQLException {
         final List<String> pkColumnNames = new ArrayList<>();
@@ -496,6 +764,11 @@ public class Db2Connection extends JdbcConnection {
         return pkColumnNames;
     }
 
+    /**
+     * Same as {@link JdbcConnection#readTableUniqueIndices(DatabaseMetaData, TableId)} but passes a
+     * {@code null} catalog, for the same reason as {@link #readPrimaryKeyNames}.
+     */
+    @Override
     public List<String> readTableUniqueIndices(DatabaseMetaData metadata, TableId id)
             throws SQLException {
         final List<String> uniqueIndexColumnNames = new ArrayList<>();
@@ -507,30 +780,21 @@ public class Db2Connection extends JdbcConnection {
                 final String columnName = rs.getString(9);
                 final int columnIndex = rs.getInt(8);
 
-                // Some databases return a null index name record, often as the first row.
-                // This index should be ignored, as should any row with an index that has been
-                // marked excluded
                 if (indexName == null || excludedIndexNames.contains(indexName)) {
                     continue;
                 }
 
-                // Check whether the index and/or its column is included by the connector
+                // Table statistics are also returned as part of the index info with a columnIndex
+                // of 0; skip them.
+                if (columnIndex == 0) {
+                    continue;
+                }
+
                 boolean indexIncluded = isTableUniqueIndexIncluded(indexName, columnName);
                 if (!indexIncluded) {
-                    // The connector considered the index and/or its column to be excluded.
-                    // Register the index as an excluded index.
                     excludedIndexNames.add(indexName);
 
                     if (firstIndexName == null || indexName.equals(firstIndexName)) {
-                        // We either have not yet found a valid first index or the index is the same
-                        // as the
-                        // current index we have processed a column for. The later can happen when
-                        // any
-                        // column after the first is seen as an excluded pattern, and in this case
-                        // the
-                        // entire index state should be discarded and any future rows related to it
-                        // will
-                        // also be discarded.
                         firstIndexName = null;
                         uniqueIndexColumnNames.clear();
                         continue;
@@ -542,18 +806,10 @@ public class Db2Connection extends JdbcConnection {
                 }
 
                 if (!indexName.equals(firstIndexName)) {
-                    // This means we've reached a point in the result set where we've processed two
-                    // index
-                    // mappings and both are included by the connector, so we return the first index
-                    // we
-                    // completely mapped.
                     return uniqueIndexColumnNames;
                 }
 
                 if (columnName != null) {
-                    // The returned columnIndex is 0 when columnName is null. These are related
-                    // to table statistics that get returned as part of the index descriptors
-                    // and should be ignored.
                     Collect.set(uniqueIndexColumnNames, columnIndex - 1, columnName, null);
                 }
             }
@@ -562,21 +818,10 @@ public class Db2Connection extends JdbcConnection {
     }
 
     /**
-     * Get the identifiers of the tables.
-     *
-     * @param databaseCatalog the name of the catalog, which is typically the database name; may be
-     *     an empty string for tables that have no catalog, or {@code null} if the catalog name
-     *     should not be used to narrow the list of table identifiers
-     * @param schemaNamePattern the pattern used to match database schema names, which may be "" to
-     *     match only those tables with no schema or {@code null} if the schema name should not be
-     *     used to narrow the list of table identifiers
-     * @param tableNamePattern the pattern used to match database table names, which may be null to
-     *     match all table names
-     * @param tableTypes the set of table types to include in the results, which may be null for all
-     *     table types
-     * @return the set of {@link TableId}s; never null but possibly empty
-     * @throws SQLException if an error occurs while accessing the database metadata
+     * Same as {@link JdbcConnection#readTableNames(String, String, String, String[])} but resolves
+     * the catalog through {@link #resolveCatalogName(String)}.
      */
+    @Override
     public Set<TableId> readTableNames(
             String databaseCatalog,
             String schemaNamePattern,

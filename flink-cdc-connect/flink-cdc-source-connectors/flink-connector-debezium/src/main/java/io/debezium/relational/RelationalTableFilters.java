@@ -9,28 +9,27 @@ import io.debezium.config.Configuration;
 import io.debezium.relational.Selectors.TableIdToStringMapper;
 import io.debezium.relational.Selectors.TableSelectionPredicateBuilder;
 import io.debezium.relational.Tables.TableFilter;
-import io.debezium.relational.history.DatabaseHistory;
+import io.debezium.relational.history.SchemaHistory;
 import io.debezium.schema.DataCollectionFilters;
+import io.debezium.util.Strings;
 
+import java.util.List;
 import java.util.function.Predicate;
 
-import static io.debezium.relational.RelationalDatabaseConnectorConfig.COLUMN_BLACKLIST;
 import static io.debezium.relational.RelationalDatabaseConnectorConfig.COLUMN_EXCLUDE_LIST;
 
-/**
- * Copied from Debezium 1.9.8.Final.
- *
- * <p>Line 146: add a method to update the tableFilter variable.
- */
 public class RelationalTableFilters implements DataCollectionFilters {
 
-    // Filter that filters tables based only on datbase/schema/system table filters but not table
+    // Filter that filters tables based only on database/schema/system table filters but not table
     // filters
     // Represents the list of tables whose schema needs to be captured
     private final TableFilter eligibleTableFilter;
     // Filter that filters tables based on table filters
+    // Copied from Flink CDC: non-final so the captured-table filter can be swapped at
+    // runtime when newly added tables are picked up.
     private TableFilter tableFilter;
     private final Predicate<String> databaseFilter;
+    private final Predicate<String> schemaFilter;
     private final String excludeColumns;
 
     /**
@@ -43,26 +42,23 @@ public class RelationalTableFilters implements DataCollectionFilters {
     public RelationalTableFilters(
             Configuration config,
             TableFilter systemTablesFilter,
-            TableIdToStringMapper tableIdMapper) {
+            TableIdToStringMapper tableIdMapper,
+            boolean useCatalogBeforeSchema) {
         // Define the filter that provides the list of tables that could be captured if configured
         final TableSelectionPredicateBuilder eligibleTables =
                 Selectors.tableSelector()
                         .includeDatabases(
-                                config.getFallbackStringProperty(
-                                        RelationalDatabaseConnectorConfig.DATABASE_INCLUDE_LIST,
-                                        RelationalDatabaseConnectorConfig.DATABASE_WHITELIST))
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.DATABASE_INCLUDE_LIST))
                         .excludeDatabases(
-                                config.getFallbackStringProperty(
-                                        RelationalDatabaseConnectorConfig.DATABASE_EXCLUDE_LIST,
-                                        RelationalDatabaseConnectorConfig.DATABASE_BLACKLIST))
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.DATABASE_EXCLUDE_LIST))
                         .includeSchemas(
-                                config.getFallbackStringProperty(
-                                        RelationalDatabaseConnectorConfig.SCHEMA_INCLUDE_LIST,
-                                        RelationalDatabaseConnectorConfig.SCHEMA_WHITELIST))
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.SCHEMA_INCLUDE_LIST))
                         .excludeSchemas(
-                                config.getFallbackStringProperty(
-                                        RelationalDatabaseConnectorConfig.SCHEMA_EXCLUDE_LIST,
-                                        RelationalDatabaseConnectorConfig.SCHEMA_BLACKLIST));
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.SCHEMA_EXCLUDE_LIST));
         final Predicate<TableId> eligibleTablePredicate = eligibleTables.build();
 
         Predicate<TableId> finalEligibleTablePredicate =
@@ -76,14 +72,12 @@ public class RelationalTableFilters implements DataCollectionFilters {
         Predicate<TableId> tablePredicate =
                 eligibleTables
                         .includeTables(
-                                config.getFallbackStringProperty(
-                                        RelationalDatabaseConnectorConfig.TABLE_INCLUDE_LIST,
-                                        RelationalDatabaseConnectorConfig.TABLE_WHITELIST),
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.TABLE_INCLUDE_LIST),
                                 tableIdMapper)
                         .excludeTables(
-                                config.getFallbackStringProperty(
-                                        RelationalDatabaseConnectorConfig.TABLE_EXCLUDE_LIST,
-                                        RelationalDatabaseConnectorConfig.TABLE_BLACKLIST),
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.TABLE_EXCLUDE_LIST),
                                 tableIdMapper)
                         .build();
 
@@ -92,19 +86,44 @@ public class RelationalTableFilters implements DataCollectionFilters {
                         ? tablePredicate.and(systemTablesFilter::isIncluded)
                         : tablePredicate;
 
-        this.tableFilter = finalTablePredicate::test;
+        // Add signal data collection tables to the filter
+        List<String> signalDataCollections =
+                config.getList(RelationalDatabaseConnectorConfig.SIGNAL_DATA_COLLECTION);
+        for (String signalDataCollection : signalDataCollections) {
+            if (!Strings.isNullOrBlank(signalDataCollection)) {
+                TableId signalDataCollectionTableId =
+                        TableId.parse(signalDataCollection.trim(), useCatalogBeforeSchema);
+                if (!finalTablePredicate.test(signalDataCollectionTableId)) {
+                    final Predicate<TableId> signalDataCollectionPredicate =
+                            Selectors.tableSelector()
+                                    .includeTables(
+                                            tableIdMapper.toString(signalDataCollectionTableId),
+                                            tableIdMapper)
+                                    .build();
+                    finalTablePredicate = finalTablePredicate.or(signalDataCollectionPredicate);
+                }
+            }
+        }
+        this.tableFilter = TableFilter.cached(finalTablePredicate::test);
 
         // Define the database filter using the include and exclude lists for database names ...
         this.databaseFilter =
                 Selectors.databaseSelector()
                         .includeDatabases(
-                                config.getFallbackStringProperty(
-                                        RelationalDatabaseConnectorConfig.DATABASE_INCLUDE_LIST,
-                                        RelationalDatabaseConnectorConfig.DATABASE_WHITELIST))
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.DATABASE_INCLUDE_LIST))
                         .excludeDatabases(
-                                config.getFallbackStringProperty(
-                                        RelationalDatabaseConnectorConfig.DATABASE_EXCLUDE_LIST,
-                                        RelationalDatabaseConnectorConfig.DATABASE_BLACKLIST))
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.DATABASE_EXCLUDE_LIST))
+                        .build();
+        this.schemaFilter =
+                Selectors.databaseSelector()
+                        .includeDatabases(
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.SCHEMA_INCLUDE_LIST))
+                        .excludeDatabases(
+                                config.getString(
+                                        RelationalDatabaseConnectorConfig.SCHEMA_EXCLUDE_LIST))
                         .build();
 
         Predicate<TableId> eligibleSchemaPredicate =
@@ -112,13 +131,15 @@ public class RelationalTableFilters implements DataCollectionFilters {
                         ? systemTablesFilter::isIncluded
                         : x -> true;
 
-        this.schemaSnapshotFilter =
-                config.getBoolean(DatabaseHistory.STORE_ONLY_CAPTURED_TABLES_DDL)
-                        ? eligibleSchemaPredicate.and(tableFilter::isIncluded)::test
-                        : eligibleSchemaPredicate::test;
+        if (config.getBoolean(SchemaHistory.STORE_ONLY_CAPTURED_TABLES_DDL)) {
+            this.schemaSnapshotFilter = eligibleSchemaPredicate.and(tableFilter::isIncluded)::test;
+        } else if (config.getBoolean(SchemaHistory.STORE_ONLY_CAPTURED_DATABASES_DDL)) {
+            this.schemaSnapshotFilter = finalEligibleTablePredicate::test;
+        } else {
+            this.schemaSnapshotFilter = eligibleSchemaPredicate::test;
+        }
 
-        this.excludeColumns =
-                config.getFallbackStringProperty(COLUMN_EXCLUDE_LIST, COLUMN_BLACKLIST);
+        this.excludeColumns = config.getString(COLUMN_EXCLUDE_LIST);
     }
 
     @Override
@@ -138,10 +159,15 @@ public class RelationalTableFilters implements DataCollectionFilters {
         return databaseFilter;
     }
 
+    public Predicate<String> schemaFilter() {
+        return schemaFilter;
+    }
+
     public String getExcludeColumns() {
         return excludeColumns;
     }
 
+    /** Copied from Flink CDC: replaces the captured-table filter at runtime. */
     public void setDataCollectionFilters(TableFilter tableFilter) {
         this.tableFilter = tableFilter;
     }

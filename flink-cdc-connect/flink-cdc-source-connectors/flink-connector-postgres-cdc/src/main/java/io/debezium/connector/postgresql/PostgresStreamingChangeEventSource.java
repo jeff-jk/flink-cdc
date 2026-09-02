@@ -8,17 +8,19 @@ package io.debezium.connector.postgresql;
 import io.debezium.DebeziumException;
 import io.debezium.connector.postgresql.connection.LogicalDecodingMessage;
 import io.debezium.connector.postgresql.connection.Lsn;
+import io.debezium.connector.postgresql.connection.OriginMessage;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.PostgresReplicationConnection;
 import io.debezium.connector.postgresql.connection.ReplicationConnection;
+import io.debezium.connector.postgresql.connection.ReplicationMessage;
 import io.debezium.connector.postgresql.connection.ReplicationMessage.Operation;
 import io.debezium.connector.postgresql.connection.ReplicationStream;
 import io.debezium.connector.postgresql.connection.WalPositionLocator;
-import io.debezium.connector.postgresql.spi.Snapshotter;
 import io.debezium.heartbeat.Heartbeat;
 import io.debezium.pipeline.ErrorHandler;
 import io.debezium.pipeline.source.spi.StreamingChangeEventSource;
 import io.debezium.relational.TableId;
+import io.debezium.snapshot.SnapshotterService;
 import io.debezium.util.Clock;
 import io.debezium.util.DelayStrategy;
 import io.debezium.util.ElapsedTimeStrategy;
@@ -32,12 +34,18 @@ import java.sql.SQLException;
 import java.util.Map;
 import java.util.Objects;
 import java.util.OptionalLong;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Future;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
 
+import static io.debezium.connector.postgresql.PostgresConnectorConfig.LsnFlushTimeoutAction;
+
 /**
- * Copied from Debezium 1.9.8.final
- *
- * <p>Line 150~151 : set the ending lsn for the replication connection.
+ * @author Horia Chiorean (hchiorea@redhat.com), Jiri Pechanec
  */
 public class PostgresStreamingChangeEventSource
         implements StreamingChangeEventSource<PostgresPartition, PostgresOffsetContext> {
@@ -66,9 +74,10 @@ public class PostgresStreamingChangeEventSource
     private final PostgresTaskContext taskContext;
     private final ReplicationConnection replicationConnection;
     private final AtomicReference<ReplicationStream> replicationStream = new AtomicReference<>();
-    private final Snapshotter snapshotter;
+    private final SnapshotterService snapshotterService;
     private final DelayStrategy pauseNoMessage;
     private final ElapsedTimeStrategy connectionProbeTimer;
+    private final ExecutorService lsnFlushExecutor;
 
     // Offset committing is an asynchronous operation.
     // When connector is restarted we cannot be sure about timing of recovery, offset committing
@@ -77,6 +86,14 @@ public class PostgresStreamingChangeEventSource
     // This flag will ensure that LSN is flushed only if we are really in message processing mode.
     private volatile boolean lsnFlushingAllowed = false;
 
+    // Offset commit is executed in a different thread.
+    // In case of failure we are going to terminate the processing gracefully from the current
+    // thread.
+    private volatile boolean commitOffsetFailure = false;
+
+    // Flag to indicate that the connector is closing to prevent new LSN flush operations
+    private volatile boolean isClosing = false;
+
     /**
      * The minimum of (number of event received since the last event sent to Kafka, number of event
      * received since last WAL growing warning issued).
@@ -84,10 +101,14 @@ public class PostgresStreamingChangeEventSource
     private long numberOfEventsSinceLastEventSentOrWalGrowingWarning = 0;
 
     private Lsn lastCompletelyProcessedLsn;
+    private PostgresOffsetContext effectiveOffset;
+
+    private ElapsedTimeStrategy refreshXmin;
+    private Long lastXmin;
 
     public PostgresStreamingChangeEventSource(
             PostgresConnectorConfig connectorConfig,
-            Snapshotter snapshotter,
+            SnapshotterService snapshotterService,
             PostgresConnection connection,
             PostgresEventDispatcher<TableId> dispatcher,
             ErrorHandler errorHandler,
@@ -101,23 +122,54 @@ public class PostgresStreamingChangeEventSource
         this.errorHandler = errorHandler;
         this.clock = clock;
         this.schema = schema;
-        pauseNoMessage =
-                DelayStrategy.constant(taskContext.getConfig().getPollInterval().toMillis());
+        pauseNoMessage = DelayStrategy.constant(taskContext.getConfig().getPollInterval());
         this.taskContext = taskContext;
-        this.snapshotter = snapshotter;
+        this.snapshotterService = snapshotterService;
         this.replicationConnection = replicationConnection;
         this.connectionProbeTimer =
                 ElapsedTimeStrategy.constant(
                         Clock.system(), connectorConfig.statusUpdateInterval());
+        this.lsnFlushExecutor =
+                Threads.newSingleThreadExecutor(
+                        PostgresStreamingChangeEventSource.class,
+                        connectorConfig.getLogicalName(),
+                        "lsn-flush");
+        if (connectorConfig.xminFetchInterval().toMillis() > 0) {
+            this.refreshXmin =
+                    ElapsedTimeStrategy.constant(
+                            Clock.SYSTEM, connectorConfig.xminFetchInterval().toMillis());
+        }
     }
 
     @Override
-    public void init() {
+    public void init(PostgresOffsetContext offsetContext) {
+
+        this.effectiveOffset =
+                offsetContext == null
+                        ? PostgresOffsetContext.initialContext(connectorConfig, connection, clock)
+                        : offsetContext;
         // refresh the schema so we have a latest view of the DB tables
+        initSchema();
+    }
+
+    private void initSchema() {
         try {
-            taskContext.refreshSchema(connection, true);
+            schema.refresh(connection, true);
         } catch (SQLException e) {
             throw new DebeziumException("Error while executing initial schema load", e);
+        }
+    }
+
+    @Override
+    public void close() {
+        isClosing = true;
+
+        if (lsnFlushExecutor != null && !lsnFlushExecutor.isShutdown()) {
+            shutdownLsnFlushExecutorGracefully();
+        }
+
+        if (connection != null) {
+            connection.close();
         }
     }
 
@@ -127,36 +179,37 @@ public class PostgresStreamingChangeEventSource
             PostgresPartition partition,
             PostgresOffsetContext offsetContext)
             throws InterruptedException {
-        if (!snapshotter.shouldStream()) {
-            LOGGER.info("Streaming is not enabled in correct configuration");
-            return;
-        }
 
         lsnFlushingAllowed = false;
 
-        // replication slot could exist at the time of starting Debezium so we will stream from the
+        // replication slot could exist at the time of starting Debezium, so we will stream from the
         // position in the slot
         // instead of the last position in the database
         boolean hasStartLsnStoredInContext = offsetContext != null;
 
-        if (!hasStartLsnStoredInContext) {
-            offsetContext =
-                    PostgresOffsetContext.initialContext(connectorConfig, connection, clock);
-        }
-
         try {
             final WalPositionLocator walPosition;
 
+            // Copied from Flink CDC: propagate the bounded stopping LSN (if any) into the
+            // replication connection so streaming stops at the end of an incremental snapshot
+            // chunk instead of running forever.
             ((PostgresReplicationConnection) replicationConnection)
-                    .setEndingPos(offsetContext.getStreamingStoppingLsn());
+                    .setEndingPos(this.effectiveOffset.getStreamingStoppingLsn());
+
             if (hasStartLsnStoredInContext) {
                 // start streaming from the last recorded position in the offset
                 final Lsn lsn =
-                        offsetContext.lastCompletelyProcessedLsn() != null
-                                ? offsetContext.lastCompletelyProcessedLsn()
-                                : offsetContext.lsn();
+                        this.effectiveOffset.hasCompletelyProcessedPosition()
+                                ? this.effectiveOffset.lastCompletelyProcessedLsn()
+                                : this.effectiveOffset.lsn();
+                final Operation lastProcessedMessageType =
+                        this.effectiveOffset.lastProcessedMessageType();
                 LOGGER.info("Retrieved latest position from stored offset '{}'", lsn);
-                walPosition = new WalPositionLocator(offsetContext.lastCommitLsn(), lsn);
+                walPosition =
+                        new WalPositionLocator(
+                                this.effectiveOffset.lastCommitLsn(),
+                                lsn,
+                                lastProcessedMessageType);
                 replicationStream.compareAndSet(
                         null, replicationConnection.startStreaming(lsn, walPosition));
             } else {
@@ -166,9 +219,9 @@ public class PostgresStreamingChangeEventSource
                 replicationStream.compareAndSet(
                         null, replicationConnection.startStreaming(walPosition));
             }
-            // for large dbs, the refresh of schema can take too much time
-            // such that the connection times out. We must enable keep
-            // alive to ensure that it doesn't time out
+
+            // Start keep alive thread to prevent connection timeout during time-consuming
+            // operations the DB side.
             ReplicationStream stream = this.replicationStream.get();
             stream.startKeepAlive(
                     Threads.newSingleThreadExecutor(
@@ -176,21 +229,20 @@ public class PostgresStreamingChangeEventSource
                             connectorConfig.getLogicalName(),
                             KEEP_ALIVE_THREAD_NAME));
 
-            init();
-
             // If we need to do a pre-snapshot streaming catch up, we should allow the snapshot
             // transaction to persist
             // but normally we want to start streaming without any open transactions.
-            if (!isInPreSnapshotCatchUpStreaming(offsetContext)) {
+            if (!isInPreSnapshotCatchUpStreaming(this.effectiveOffset)) {
                 connection.commit();
             }
 
             this.lastCompletelyProcessedLsn = replicationStream.get().startLsn();
 
-            if (walPosition.searchingEnabled()) {
-                searchWalPosition(context, stream, walPosition);
+            if (walPosition.searchingEnabled()
+                    && this.effectiveOffset.hasCompletelyProcessedPosition()) {
+                searchWalPosition(context, partition, this.effectiveOffset, stream, walPosition);
                 try {
-                    if (!isInPreSnapshotCatchUpStreaming(offsetContext)) {
+                    if (!isInPreSnapshotCatchUpStreaming(this.effectiveOffset)) {
                         connection.commit();
                     }
                 } catch (Exception e) {
@@ -209,23 +261,29 @@ public class PostgresStreamingChangeEventSource
                                 connectorConfig.getLogicalName(),
                                 KEEP_ALIVE_THREAD_NAME));
             }
-            processMessages(context, partition, offsetContext, stream);
+            processMessages(context, partition, this.effectiveOffset, stream);
         } catch (Throwable e) {
             errorHandler.setProducerThrowable(e);
         } finally {
-            if (replicationConnection != null) {
-                LOGGER.debug("stopping streaming...");
-                // stop the keep alive thread, this also shuts down the
-                // executor pool
-                ReplicationStream stream = replicationStream.get();
-                if (stream != null) {
-                    stream.stopKeepAlive();
-                }
-                // TODO author=Horia Chiorean date=08/11/2016 description=Ideally we'd close the
-                // stream, but it's not reliable atm (see javadoc)
-                // replicationStream.close();
-                // close the connection - this should also disconnect the current stream even if
-                // it's blocking
+            cleanUpStreamingOnStop(offsetContext);
+        }
+    }
+
+    private void cleanUpStreamingOnStop(PostgresOffsetContext offsetContext) {
+        if (replicationConnection != null) {
+            LOGGER.debug("stopping streaming...");
+            // stop the keep alive thread, this also shuts down the
+            // executor pool
+            ReplicationStream stream = replicationStream.get();
+            if (stream != null) {
+                stream.stopKeepAlive();
+            }
+            // TODO author=Horia Chiorean date=08/11/2016 description=Ideally we'd close the stream,
+            // but it's not reliable atm (see javadoc)
+            // replicationStream.close();
+            // close the connection - this should also disconnect the current stream even if it's
+            // blocking
+            if (offsetContext != null) {
                 try {
                     if (!isInPreSnapshotCatchUpStreaming(offsetContext)) {
                         connection.commit();
@@ -234,9 +292,16 @@ public class PostgresStreamingChangeEventSource
                 } catch (Exception e) {
                     LOGGER.debug("Exception while closing the connection", e);
                 }
-                replicationStream.set(null);
             }
+            replicationStream.set(null);
         }
+    }
+
+    private boolean haveNotReceivedStreamingStoppingLsn(
+            PostgresOffsetContext offsetContext, Lsn lastCompletelyProcessedLsn) {
+        return offsetContext.getStreamingStoppingLsn() == null
+                || (lastCompletelyProcessedLsn.compareTo(offsetContext.getStreamingStoppingLsn())
+                        < 0);
     }
 
     private void processMessages(
@@ -248,107 +313,13 @@ public class PostgresStreamingChangeEventSource
         LOGGER.info("Processing messages");
         int noMessageIterations = 0;
         while (context.isRunning()
-                && (offsetContext.getStreamingStoppingLsn() == null
-                        || (lastCompletelyProcessedLsn.compareTo(
-                                        offsetContext.getStreamingStoppingLsn())
-                                < 0))) {
-
+                && haveNotReceivedStreamingStoppingLsn(offsetContext, lastCompletelyProcessedLsn)
+                && !commitOffsetFailure) {
             boolean receivedMessage =
                     stream.readPending(
-                            message -> {
-                                final Lsn lsn = stream.lastReceivedLsn();
-
-                                if (message.isLastEventForLsn()) {
-                                    lastCompletelyProcessedLsn = lsn;
-                                }
-
-                                // Tx BEGIN/END event
-                                if (message.isTransactionalMessage()) {
-                                    if (!connectorConfig.shouldProvideTransactionMetadata()) {
-                                        LOGGER.trace("Received transactional message {}", message);
-                                        // Don't skip on BEGIN message as it would flush LSN for the
-                                        // whole transaction
-                                        // too early
-                                        if (message.getOperation() == Operation.COMMIT) {
-                                            commitMessage(partition, offsetContext, lsn);
-                                        }
-                                        return;
-                                    }
-
-                                    offsetContext.updateWalPosition(
-                                            lsn,
-                                            lastCompletelyProcessedLsn,
-                                            message.getCommitTime(),
-                                            toLong(message.getTransactionId()),
-                                            taskContext.getSlotXmin(connection),
-                                            null);
-                                    if (message.getOperation() == Operation.BEGIN) {
-                                        dispatcher.dispatchTransactionStartedEvent(
-                                                partition,
-                                                toString(message.getTransactionId()),
-                                                offsetContext);
-                                    } else if (message.getOperation() == Operation.COMMIT) {
-                                        commitMessage(partition, offsetContext, lsn);
-                                        dispatcher.dispatchTransactionCommittedEvent(
-                                                partition, offsetContext);
-                                    }
-                                    maybeWarnAboutGrowingWalBacklog(true);
-                                } else if (message.getOperation() == Operation.MESSAGE) {
-                                    offsetContext.updateWalPosition(
-                                            lsn,
-                                            lastCompletelyProcessedLsn,
-                                            message.getCommitTime(),
-                                            toLong(message.getTransactionId()),
-                                            taskContext.getSlotXmin(connection));
-
-                                    // non-transactional message that will not be followed by a
-                                    // COMMIT message
-                                    if (message.isLastEventForLsn()) {
-                                        commitMessage(partition, offsetContext, lsn);
-                                    }
-
-                                    dispatcher.dispatchLogicalDecodingMessage(
-                                            partition,
-                                            offsetContext,
-                                            clock.currentTimeAsInstant().toEpochMilli(),
-                                            (LogicalDecodingMessage) message);
-
-                                    maybeWarnAboutGrowingWalBacklog(true);
-                                }
-                                // DML event
-                                else {
-                                    TableId tableId = null;
-                                    if (message.getOperation() != Operation.NOOP) {
-                                        tableId = PostgresSchema.parse(message.getTable());
-                                        Objects.requireNonNull(tableId);
-                                    }
-
-                                    offsetContext.updateWalPosition(
-                                            lsn,
-                                            lastCompletelyProcessedLsn,
-                                            message.getCommitTime(),
-                                            toLong(message.getTransactionId()),
-                                            taskContext.getSlotXmin(connection),
-                                            tableId);
-
-                                    boolean dispatched =
-                                            message.getOperation() != Operation.NOOP
-                                                    && dispatcher.dispatchDataChangeEvent(
-                                                            partition,
-                                                            tableId,
-                                                            new PostgresChangeRecordEmitter(
-                                                                    partition,
-                                                                    offsetContext,
-                                                                    clock,
-                                                                    connectorConfig,
-                                                                    schema,
-                                                                    connection,
-                                                                    tableId,
-                                                                    message));
-
-                                    maybeWarnAboutGrowingWalBacklog(dispatched);
-                                }
-                            });
+                            message ->
+                                    processReplicationMessages(
+                                            partition, offsetContext, stream, message));
 
             probeConnectionIfNeeded();
 
@@ -356,9 +327,8 @@ public class PostgresStreamingChangeEventSource
                 noMessageIterations = 0;
                 lsnFlushingAllowed = true;
             } else {
-                if (offsetContext.hasCompletelyProcessedPosition()) {
-                    dispatcher.dispatchHeartbeatEvent(partition, offsetContext);
-                }
+                dispatcher.dispatchHeartbeatEventAlsoToIncrementalSnapshot(
+                        partition, offsetContext);
                 noMessageIterations++;
                 if (noMessageIterations >= THROTTLE_NO_MESSAGE_BEFORE_PAUSE) {
                     noMessageIterations = 0;
@@ -375,11 +345,170 @@ public class PostgresStreamingChangeEventSource
                 // for the snapshot, this block must not commit during catch up streaming.
                 connection.commit();
             }
+
+            if (context.isPaused()) {
+                LOGGER.info("Streaming will now pause");
+                context.streamingPaused();
+                context.waitSnapshotCompletion();
+                LOGGER.info("Streaming resumed");
+            }
+        }
+    }
+
+    private Long getSlotXmin() throws SQLException {
+        // when xmin fetch is set to 0, we don't track it to ignore any performance of querying the
+        // slot periodically
+        if (connectorConfig.xminFetchInterval().toMillis() <= 0) {
+            return null;
+        }
+        assert (this.refreshXmin != null);
+
+        if (this.refreshXmin.hasElapsed() || lastXmin == null) {
+            lastXmin =
+                    connection.getSlotXmin(
+                            connectorConfig.slotName(),
+                            connectorConfig.plugin().getPostgresPluginName());
+            if (LOGGER.isDebugEnabled()) {
+                LOGGER.debug("Fetched new xmin from slot of {}", lastXmin);
+            }
+        } else {
+            if (LOGGER.isTraceEnabled()) {
+                LOGGER.trace("reusing xmin value of {}", lastXmin);
+            }
+        }
+
+        return lastXmin;
+    }
+
+    private void processReplicationMessages(
+            PostgresPartition partition,
+            PostgresOffsetContext offsetContext,
+            ReplicationStream stream,
+            ReplicationMessage message)
+            throws SQLException, InterruptedException {
+
+        final Lsn lsn = stream.lastReceivedLsn();
+        LOGGER.trace("Processing replication message {}", message);
+        if (message.isLastEventForLsn()) {
+            lastCompletelyProcessedLsn = lsn;
+        }
+
+        // Tx BEGIN/END event
+        if (message.isTransactionalMessage()) {
+            if (message.getOperation() == Operation.BEGIN) {
+                offsetContext.clearOrigin();
+            }
+
+            offsetContext.updateWalPosition(
+                    lsn,
+                    lastCompletelyProcessedLsn,
+                    message.getCommitTime(),
+                    toLong(message.getTransactionId()),
+                    getSlotXmin(),
+                    null,
+                    message.getOperation());
+
+            if (!connectorConfig.shouldProvideTransactionMetadata()) {
+                LOGGER.trace("Received transactional message {}", message);
+                // Don't skip on BEGIN message as it would flush LSN for the whole transaction
+                // too early
+                if (message.getOperation() == Operation.COMMIT) {
+                    commitMessage(partition, offsetContext, lsn);
+                    dispatcher.dispatchTransactionCommittedEvent(
+                            partition, offsetContext, message.getCommitTime());
+                }
+                return;
+            }
+
+            if (message.getOperation() == Operation.BEGIN) {
+                dispatcher.dispatchTransactionStartedEvent(
+                        partition,
+                        toString(message.getTransactionId()),
+                        offsetContext,
+                        message.getCommitTime());
+            } else if (message.getOperation() == Operation.COMMIT) {
+                commitMessage(partition, offsetContext, lsn);
+                dispatcher.dispatchTransactionCommittedEvent(
+                        partition, offsetContext, message.getCommitTime());
+            }
+            maybeWarnAboutGrowingWalBacklog(true);
+        } else if (message.getOperation() == Operation.MESSAGE) {
+            offsetContext.updateWalPosition(
+                    lsn,
+                    lastCompletelyProcessedLsn,
+                    message.getCommitTime(),
+                    toLong(message.getTransactionId()),
+                    getSlotXmin(),
+                    message.getOperation());
+
+            // non-transactional message that will not be followed by a COMMIT message
+            if (message.isLastEventForLsn()) {
+                commitMessage(partition, offsetContext, lsn);
+            }
+
+            dispatcher.dispatchLogicalDecodingMessage(
+                    partition,
+                    offsetContext,
+                    clock.currentTimeAsInstant().toEpochMilli(),
+                    (LogicalDecodingMessage) message);
+
+            maybeWarnAboutGrowingWalBacklog(true);
+        }
+        // ORIGIN message - update origin state in offset context
+        else if (message.getOperation() == Operation.ORIGIN) {
+            OriginMessage originMessage = (OriginMessage) message;
+            offsetContext.updateOrigin(originMessage.getOriginName(), originMessage.getOriginLsn());
+            LOGGER.trace(
+                    "Updated origin information: name={}, lsn={}",
+                    originMessage.getOriginName(),
+                    originMessage.getOriginLsn());
+        }
+        // DML event
+        else {
+
+            if (message.getOperation() == Operation.NOOP) {
+                LOGGER.info(
+                        "Received a NOOP event. This event is no longer processed, and ignored.");
+                return;
+            }
+
+            TableId tableId = null;
+            if (!message.isSkippedMessage()) {
+                tableId = PostgresSchema.parse(message.getTable());
+                Objects.requireNonNull(tableId);
+            }
+
+            offsetContext.updateWalPosition(
+                    lsn,
+                    lastCompletelyProcessedLsn,
+                    message.getCommitTime(),
+                    toLong(message.getTransactionId()),
+                    getSlotXmin(),
+                    tableId,
+                    message.getOperation());
+
+            boolean dispatched =
+                    dispatcher.dispatchDataChangeEvent(
+                            partition,
+                            tableId,
+                            new PostgresChangeRecordEmitter(
+                                    partition,
+                                    offsetContext,
+                                    clock,
+                                    connectorConfig,
+                                    schema,
+                                    connection,
+                                    tableId,
+                                    message));
+
+            maybeWarnAboutGrowingWalBacklog(dispatched);
         }
     }
 
     private void searchWalPosition(
             ChangeEventSourceContext context,
+            PostgresPartition partition,
+            PostgresOffsetContext offsetContext,
             final ReplicationStream stream,
             final WalPositionLocator walPosition)
             throws SQLException, InterruptedException {
@@ -399,6 +528,8 @@ public class PostgresStreamingChangeEventSource
             if (receivedMessage) {
                 noMessageIterations = 0;
             } else {
+                dispatcher.dispatchHeartbeatEventAlsoToIncrementalSnapshot(
+                        partition, offsetContext);
                 noMessageIterations++;
                 if (noMessageIterations >= THROTTLE_NO_MESSAGE_BEFORE_PAUSE) {
                     noMessageIterations = 0;
@@ -465,39 +596,134 @@ public class PostgresStreamingChangeEventSource
     }
 
     @Override
-    public void commitOffset(Map<String, ?> offset) {
-        try {
-            ReplicationStream replicationStream = this.replicationStream.get();
-            final Lsn commitLsn =
-                    Lsn.valueOf((Long) offset.get(PostgresOffsetContext.LAST_COMMIT_LSN_KEY));
-            final Lsn changeLsn =
-                    Lsn.valueOf(
-                            (Long)
-                                    offset.get(
-                                            PostgresOffsetContext
-                                                    .LAST_COMPLETELY_PROCESSED_LSN_KEY));
-            final Lsn lsn = (commitLsn != null) ? commitLsn : changeLsn;
+    public void commitOffset(Map<String, ?> partition, Map<String, ?> offset) {
+        ReplicationStream replicationStream = this.replicationStream.get();
+        final Lsn commitLsn =
+                Lsn.valueOf((Long) offset.get(PostgresOffsetContext.LAST_COMMIT_LSN_KEY));
+        final Lsn changeLsn =
+                Lsn.valueOf(
+                        (Long) offset.get(PostgresOffsetContext.LAST_COMPLETELY_PROCESSED_LSN_KEY));
+        final Lsn lsn = (commitLsn != null) ? commitLsn : changeLsn;
 
-            if (replicationStream != null && lsn != null) {
-                if (!lsnFlushingAllowed) {
-                    LOGGER.info(
-                            "Received offset commit request on '{}', but ignoring it. LSN flushing is not allowed yet",
-                            lsn);
-                    return;
-                }
-
-                if (LOGGER.isDebugEnabled()) {
-                    LOGGER.debug("Flushing LSN to server: {}", lsn);
-                }
-                // tell the server the point up to which we've processed data, so it can be free to
-                // recycle WAL segments
-                replicationStream.flushLsn(lsn);
-            } else {
-                LOGGER.debug("Streaming has already stopped, ignoring commit callback...");
+        LOGGER.debug(
+                "Received offset commit request on commit LSN '{}' and change LSN '{}'",
+                commitLsn,
+                changeLsn);
+        if (replicationStream != null && lsn != null) {
+            if (!lsnFlushingAllowed) {
+                LOGGER.info(
+                        "Received offset commit request on '{}', but ignoring it. LSN flushing is not allowed yet",
+                        lsn);
+                return;
             }
-        } catch (SQLException e) {
-            throw new ConnectException(e);
+
+            if (LOGGER.isDebugEnabled()) {
+                LOGGER.debug("Flushing LSN to server: {}", lsn);
+            }
+            // tell the server the point up to which we've processed data, so it can be free to
+            // recycle WAL segments
+            Future<Void> future = null;
+            try {
+                future =
+                        lsnFlushExecutor.submit(
+                                () -> {
+                                    try {
+                                        replicationStream.flushLsn(lsn);
+                                        return null;
+                                    } catch (SQLException e) {
+                                        commitOffsetFailure = true;
+                                        cleanUpStreamingOnStop(null);
+                                        throw new ConnectException(e);
+                                    }
+                                });
+
+                future.get(connectorConfig.lsnFlushTimeout().toMillis(), TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                future.cancel(true);
+                // Handle the timeout according to configuration
+                handleTimeout(lsn);
+            } catch (InterruptedException e) {
+                future.cancel(true);
+                Thread.currentThread().interrupt();
+                LOGGER.warn(
+                        "LSN flush operation for '{}' was interrupted. Continuing without waiting for flush completion.",
+                        lsn);
+            } catch (ExecutionException e) {
+                Throwable cause = e.getCause();
+                if (cause instanceof ConnectException) {
+                    throw (ConnectException) cause;
+                }
+                throw new ConnectException("LSN flush operation failed", cause);
+            } catch (RejectedExecutionException e) {
+                if (isClosing) {
+                    LOGGER.debug("LSN flush rejected due to connector shutdown, ignoring");
+                } else {
+                    LOGGER.error("LSN flush operation was rejected by executor");
+                    throw new ConnectException("LSN flush operation rejected by executor", e);
+                }
+            }
+        } else {
+            LOGGER.debug("Streaming has already stopped, ignoring commit callback...");
         }
+    }
+
+    /**
+     * Handles the scenario when an LSN flush timeout occurs.
+     *
+     * @param lsn the LSN that failed to flush
+     */
+    private void handleTimeout(Lsn lsn) {
+        LsnFlushTimeoutAction action = connectorConfig.lsnFlushTimeoutAction();
+        long timeoutMillis = connectorConfig.lsnFlushTimeout().toMillis();
+        switch (action) {
+            case FAIL:
+                LOGGER.error(
+                        "LSN flush operation for LSN '{}' did not complete within the configured timeout of {} ms. ",
+                        lsn,
+                        timeoutMillis);
+                throw new ConnectException(
+                        String.format(
+                                "LSN flush operation timed out for LSN '%s'. "
+                                        + "Task is configured to fail on timeout as configured by lsn.flush.timeout.action configuration.",
+                                lsn));
+            case WARN:
+                LOGGER.warn(
+                        "LSN flush operation for LSN '{}' did not complete within the configured timeout of {} ms. "
+                                + "Continuing to process as configured by lsn.flush.timeout.action configuration.",
+                        lsn,
+                        timeoutMillis);
+                break;
+            case IGNORE:
+                LOGGER.debug(
+                        "LSN flush operation for LSN '{}' did not complete within the configured timeout of {} ms. "
+                                + "Continuing to process as configured by lsn.flush.timeout.action configuration.",
+                        lsn,
+                        timeoutMillis);
+                break;
+        }
+    }
+
+    /** Gracefully shuts downs lsnFlushExecutor. */
+    private void shutdownLsnFlushExecutorGracefully() {
+        try {
+            lsnFlushExecutor.shutdown();
+            long timeoutSeconds = connectorConfig.lsnFlushTimeout().toSeconds();
+            if (!lsnFlushExecutor.awaitTermination(timeoutSeconds, TimeUnit.SECONDS)) {
+                LOGGER.warn(
+                        "Lsn flush executor did not terminate gracefully within {} second, forcing shutdown",
+                        timeoutSeconds);
+                lsnFlushExecutor.shutdownNow();
+            }
+        } catch (InterruptedException e) {
+            LOGGER.warn("Interrupted while shutting down lsn flush executor, forcing shutdown");
+            lsnFlushExecutor.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
+    }
+
+    @Override
+    public PostgresOffsetContext getOffsetContext() {
+        return effectiveOffset;
     }
 
     /**
@@ -524,7 +750,7 @@ public class PostgresStreamingChangeEventSource
     }
 
     @FunctionalInterface
-    public static interface PgConnectionSupplier {
+    public interface PgConnectionSupplier {
         BaseConnection get() throws SQLException;
     }
 }

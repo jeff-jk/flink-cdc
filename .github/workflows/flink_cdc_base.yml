@@ -22,7 +22,7 @@ on:
         description: "Jdk versions to test against."
         required: false
         type: string
-        default: "['11']"
+        default: "['17']"
       flink-versions:
         description: "Flink versions to test against."
         required: false

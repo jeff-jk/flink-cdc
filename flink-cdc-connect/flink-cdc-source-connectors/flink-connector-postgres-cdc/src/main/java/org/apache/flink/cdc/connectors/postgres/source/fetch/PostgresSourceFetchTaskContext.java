@@ -35,6 +35,7 @@ import org.apache.flink.cdc.connectors.postgres.source.utils.ChunkUtils;
 import org.apache.flink.table.types.logical.RowType;
 
 import io.debezium.DebeziumException;
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.config.Configuration;
 import io.debezium.connector.base.ChangeEventQueue;
 import io.debezium.connector.postgresql.PostgresConnectorConfig;
@@ -45,10 +46,8 @@ import io.debezium.connector.postgresql.PostgresOffsetContext;
 import io.debezium.connector.postgresql.PostgresPartition;
 import io.debezium.connector.postgresql.PostgresSchema;
 import io.debezium.connector.postgresql.PostgresTaskContext;
-import io.debezium.connector.postgresql.PostgresTopicSelector;
 import io.debezium.connector.postgresql.connection.PostgresConnection;
 import io.debezium.connector.postgresql.connection.ReplicationConnection;
-import io.debezium.connector.postgresql.spi.Snapshotter;
 import io.debezium.data.Envelope;
 import io.debezium.heartbeat.Heartbeat;
 import io.debezium.heartbeat.HeartbeatFactory;
@@ -62,7 +61,8 @@ import io.debezium.relational.Column;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
-import io.debezium.schema.TopicSelector;
+import io.debezium.snapshot.SnapshotterService;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.errors.RetriableException;
 import org.apache.kafka.connect.source.SourceRecord;
@@ -76,7 +76,6 @@ import static io.debezium.connector.AbstractSourceInfo.TABLE_NAME_KEY;
 import static io.debezium.connector.postgresql.PostgresConnectorConfig.DROP_SLOT_ON_STOP;
 import static io.debezium.connector.postgresql.PostgresConnectorConfig.PLUGIN_NAME;
 import static io.debezium.connector.postgresql.PostgresConnectorConfig.SLOT_NAME;
-import static io.debezium.connector.postgresql.PostgresConnectorConfig.SNAPSHOT_MODE;
 import static io.debezium.connector.postgresql.PostgresObjectUtils.createReplicationConnection;
 import static io.debezium.connector.postgresql.PostgresObjectUtils.newPostgresValueConverterBuilder;
 
@@ -98,7 +97,7 @@ public class PostgresSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
     private CDCPostgresDispatcher postgresDispatcher;
     private EventMetadataProvider metadataProvider;
     private SnapshotChangeEventSourceMetrics<PostgresPartition> snapshotChangeEventSourceMetrics;
-    private Snapshotter snapShotter;
+    private SnapshotterService snapshotterService;
 
     public PostgresSourceFetchTaskContext(
             JdbcSourceConfig sourceConfig, PostgresDialect dataSourceDialect) {
@@ -168,10 +167,11 @@ public class PostgresSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
                                     .build());
         }
         setDbzConnectorConfig(dbzConfig);
-        PostgresConnectorConfig.SnapshotMode snapshotMode =
-                PostgresConnectorConfig.SnapshotMode.parse(
-                        dbzConfig.getConfig().getString(SNAPSHOT_MODE));
-        this.snapShotter = snapshotMode.getSnapshotter(dbzConfig.getConfig());
+        // Debezium 3.x: snapshotters are resolved through the service registry instead of
+        // SnapshotMode.getSnapshotter().
+        PostgresObjectUtils.registerServiceProviders(dbzConfig);
+        this.snapshotterService =
+                dbzConfig.getServiceRegistry().tryGetService(SnapshotterService.class);
 
         PostgresConnection.PostgresValueConverterBuilder valueConverterBuilder =
                 newPostgresValueConverterBuilder(dbzConfig);
@@ -179,15 +179,18 @@ public class PostgresSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
                 new PostgresConnection(
                         dbzConfig.getJdbcConfig(), valueConverterBuilder, CONNECTION_NAME);
 
-        TopicSelector<TableId> topicSelector = PostgresTopicSelector.create(dbzConfig);
+        TopicNamingStrategy<TableId> topicNamingStrategy =
+                dbzConfig.getTopicNamingStrategy(CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
+
+        this.taskContext = PostgresObjectUtils.newTaskContext(dbzConfig);
 
         try {
             this.schema =
                     PostgresObjectUtils.newSchema(
                             jdbcConnection,
                             dbzConfig,
-                            jdbcConnection.getTypeRegistry(),
-                            topicSelector,
+                            taskContext,
+                            topicNamingStrategy,
                             valueConverterBuilder.build(jdbcConnection.getTypeRegistry()),
                             sourceSplitBase.getTableSchemas().values());
         } catch (SQLException e) {
@@ -197,15 +200,17 @@ public class PostgresSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
         this.offsetContext =
                 loadStartingOffsetState(
                         new PostgresOffsetContext.Loader(dbzConfig), sourceSplitBase);
-        this.partition = new PostgresPartition(dbzConfig.getLogicalName());
-        this.taskContext = PostgresObjectUtils.newTaskContext(dbzConfig, schema, topicSelector);
+        this.partition =
+                new PostgresPartition(dbzConfig.getLogicalName(), dbzConfig.databaseName());
 
         if (replicationConnection == null) {
             replicationConnection =
                     createReplicationConnection(
-                            this.taskContext,
+                            this.schema,
                             jdbcConnection,
-                            this.snapShotter.shouldSnapshot(),
+                            this.snapshotterService
+                                    .getSnapshotter()
+                                    .shouldSnapshotData(false, false),
                             dbzConfig);
         }
 
@@ -223,50 +228,50 @@ public class PostgresSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
                         // .buffering()
                         .build();
 
-        this.errorHandler = new PostgresErrorHandler(getDbzConnectorConfig(), queue);
+        this.errorHandler = new PostgresErrorHandler(getDbzConnectorConfig(), queue, null);
         this.metadataProvider = PostgresObjectUtils.newEventMetadataProvider();
 
         PostgresConnectorConfig finalDbzConfig = dbzConfig;
         this.postgresDispatcher =
                 new CDCPostgresDispatcher(
                         finalDbzConfig,
-                        topicSelector,
+                        topicNamingStrategy,
                         schema,
                         queue,
                         finalDbzConfig.getTableFilters().dataCollectionFilter(),
                         DataChangeEvent::new,
                         metadataProvider,
-                        new HeartbeatFactory<>(
-                                dbzConfig,
-                                topicSelector,
-                                schemaNameAdjuster,
-                                () ->
-                                        new PostgresConnection(
-                                                finalDbzConfig.getJdbcConfig(),
-                                                PostgresConnection.CONNECTION_GENERAL),
-                                exception -> {
-                                    String sqlErrorId = exception.getSQLState();
-                                    switch (sqlErrorId) {
-                                        case "57P01":
-                                            // Postgres error admin_shutdown, see
-                                            // https://www.postgresql.org/docs/12/errcodes-appendix.html
-                                            throw new DebeziumException(
-                                                    "Could not execute heartbeat action query (Error: "
-                                                            + sqlErrorId
-                                                            + ")",
-                                                    exception);
-                                        case "57P03":
-                                            // Postgres error cannot_connect_now, see
-                                            // https://www.postgresql.org/docs/12/errcodes-appendix.html
-                                            throw new RetriableException(
-                                                    "Could not execute heartbeat action query (Error: "
-                                                            + sqlErrorId
-                                                            + ")",
-                                                    exception);
-                                        default:
-                                            break;
-                                    }
-                                }),
+                        new HeartbeatFactory<>()
+                                .getScheduledHeartbeat(
+                                        finalDbzConfig,
+                                        () ->
+                                                new PostgresConnection(
+                                                        finalDbzConfig.getJdbcConfig(),
+                                                        PostgresConnection.CONNECTION_GENERAL),
+                                        exception -> {
+                                            String sqlErrorId = exception.getSQLState();
+                                            switch (sqlErrorId) {
+                                                case "57P01":
+                                                    // Postgres error admin_shutdown, see
+                                                    // https://www.postgresql.org/docs/12/errcodes-appendix.html
+                                                    throw new DebeziumException(
+                                                            "Could not execute heartbeat action query (Error: "
+                                                                    + sqlErrorId
+                                                                    + ")",
+                                                            exception);
+                                                case "57P03":
+                                                    // Postgres error cannot_connect_now, see
+                                                    // https://www.postgresql.org/docs/12/errcodes-appendix.html
+                                                    throw new RetriableException(
+                                                            "Could not execute heartbeat action query (Error: "
+                                                                    + sqlErrorId
+                                                                    + ")",
+                                                            exception);
+                                                default:
+                                                    break;
+                                            }
+                                        },
+                                        queue),
                         schemaNameAdjuster);
         schema.setDispatcher(postgresDispatcher);
 
@@ -366,8 +371,8 @@ public class PostgresSourceFetchTaskContext extends JdbcSourceFetchTaskContext {
         return snapshotChangeEventSourceMetrics;
     }
 
-    public Snapshotter getSnapShotter() {
-        return snapShotter;
+    public SnapshotterService getSnapshotterService() {
+        return snapshotterService;
     }
 
     public String getSlotName() {

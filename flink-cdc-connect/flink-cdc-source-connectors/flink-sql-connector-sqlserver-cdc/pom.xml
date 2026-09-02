@@ -52,9 +52,20 @@ limitations under the License.
                             <shadeTestJar>false</shadeTestJar>
                             <artifactSet>
                                 <includes>
+                                    <!-- Debezium 3.x split debezium-core into several artifacts
+                                         (debezium-connector-common, debezium-util,
+                                         debezium-config, debezium-storage-*, ...). Including
+                                         "debezium-core" alone silently produced an uber jar
+                                         without any Debezium core classes. -->
                                     <include>io.debezium:debezium-api</include>
                                     <include>io.debezium:debezium-embedded</include>
-                                    <include>io.debezium:debezium-core</include>
+                                    <include>io.debezium:debezium-connector-common</include>
+                                    <include>io.debezium:debezium-config</include>
+                                    <include>io.debezium:debezium-util</include>
+                                    <include>io.debezium:debezium-connect-plugins</include>
+                                    <include>io.debezium:debezium-openlineage-api</include>
+                                    <include>io.debezium:debezium-storage-file</include>
+                                    <include>io.debezium:debezium-storage-kafka</include>
                                     <include>io.debezium:debezium-connector-sqlserver</include>
                                     <include>org.apache.flink:flink-connector-debezium</include>
                                     <include>org.apache.flink:flink-cdc-base</include>

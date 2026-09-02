@@ -29,6 +29,26 @@ limitations under the License.
     <name>flink-connector-vitess-cdc</name>
     <packaging>jar</packaging>
 
+    <dependencyManagement>
+        <dependencies>
+            <!--
+              debezium-connector-vitess:3.6.1.Final moved io.vitess:vitess-client from 12.0.0 to
+              23.0.0, whose generated code calls com.google.protobuf.MapFieldReflectionAccessor.
+              That class does not exist before protobuf-java 3.25, and the version this module
+              otherwise resolves is 3.11.4, so io.vitess.client.Proto.bindQuery fails with
+              NoClassDefFoundError the first time VitessReplicationConnection executes a query,
+              i.e. on every Vitess job. Pinning the runtime to a protobuf that has the class is the
+              minimum fix; it is not the whole story, because vitess-client 23.0.0-rc1 is a release
+              candidate and must not ship in a release artifact.
+            -->
+            <dependency>
+                <groupId>com.google.protobuf</groupId>
+                <artifactId>protobuf-java</artifactId>
+                <version>3.25.5</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
+
     <dependencies>
 
         <!-- Debezium dependencies -->
@@ -48,6 +68,31 @@ limitations under the License.
             <groupId>io.debezium</groupId>
             <artifactId>debezium-connector-vitess</artifactId>
             <version>${debezium.version}</version>
+            <!--
+              debezium-connector-vitess:3.6.1.Final declares junit-jupiter and
+              junit-platform-launcher at COMPILE scope in its own POM, so without these exclusions
+              370 org/junit/platform classes plus opentest4j and apiguardian end up inside the
+              released flink-sql-connector-vitess-cdc uber jar. Upstream Debezium bug; excluded here
+              so the convenience binary does not ship a test framework.
+            -->
+            <exclusions>
+                <exclusion>
+                    <groupId>org.junit.jupiter</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.junit.platform</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.opentest4j</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>org.apiguardian</groupId>
+                    <artifactId>*</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <dependency>

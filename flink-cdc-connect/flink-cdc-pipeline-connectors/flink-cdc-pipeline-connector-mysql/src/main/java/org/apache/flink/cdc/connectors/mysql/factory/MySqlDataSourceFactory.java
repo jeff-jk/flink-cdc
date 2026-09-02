@@ -43,6 +43,7 @@ import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.catalog.ObjectPath;
 
 import com.mysql.cj.conf.PropertyKey;
+import io.debezium.connector.mysql.MySqlConnectorConfig;
 import io.debezium.relational.RelationalDatabaseConnectorConfig;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -185,6 +186,16 @@ public class MySqlDataSourceFactory implements DataSourceFactory {
                             + RelationalDatabaseConnectorConfig.INCLUDE_SCHEMA_COMMENTS.name(),
                     "true");
         }
+
+        // Debezium 3.x added a second MySQL DDL grammar and made it the default
+        // (`ddl.parser.type=default`, the Oracle-MySQL grammar). This connector's DDL listeners
+        // (CustomMySqlAntlrDdlParser and friends) are written against the Positive Technologies
+        // grammar, so pin Debezium's own schema model to the same grammar. `putIfAbsent` keeps an
+        // explicit user-supplied `debezium.ddl.parser.type` in charge.
+        configMap.putIfAbsent(
+                DebeziumOptions.DEBEZIUM_OPTIONS_PREFIX
+                        + MySqlConnectorConfig.DDL_PARSER_TYPE.name(),
+                MySqlConnectorConfig.DdlParserType.LEGACY.getValue());
 
         if (!treatTinyInt1AsBoolean) {
             // set jdbc config 'tinyInt1isBit' to false

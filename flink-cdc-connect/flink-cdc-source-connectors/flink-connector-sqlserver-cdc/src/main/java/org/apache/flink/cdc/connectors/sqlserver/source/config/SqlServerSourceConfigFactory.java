@@ -43,8 +43,9 @@ public class SqlServerSourceConfigFactory extends JdbcSourceConfigFactory {
 
         // set database history impl to flink database history
         props.setProperty(
-                "database.history", EmbeddedFlinkDatabaseHistory.class.getCanonicalName());
-        props.setProperty("database.history.instance.name", UUID.randomUUID() + "_" + subtask);
+                "schema.history.internal", EmbeddedFlinkDatabaseHistory.class.getCanonicalName());
+        props.setProperty(
+                "schema.history.internal.instance.name", UUID.randomUUID() + "_" + subtask);
 
         // hard code server name, because we don't need to distinguish it, docs:
         // Logical name that identifies and provides a namespace for the SQL Server database
@@ -52,13 +53,19 @@ public class SqlServerSourceConfigFactory extends JdbcSourceConfigFactory {
         // all other connectors, since it is used as a prefix for all Kafka topic names
         // emanating from this connector. Only alphanumeric characters and underscores should be
         // used.
-        props.setProperty("database.server.name", DATABASE_SERVER_NAME);
+        // Debezium 3.x: "database.server.name" was replaced by "topic.prefix".
+        props.setProperty("topic.prefix", DATABASE_SERVER_NAME);
         props.setProperty("database.hostname", checkNotNull(hostname));
         props.setProperty("database.user", checkNotNull(username));
         props.setProperty("database.password", checkNotNull(password));
         props.setProperty("database.port", String.valueOf(port));
-        props.setProperty("database.history.skip.unparseable.ddl", String.valueOf(true));
+        props.setProperty("schema.history.internal.skip.unparseable.ddl", String.valueOf(true));
         props.setProperty("database.dbname", checkNotNull(databaseList.get(0)));
+        // Debezium 3.x: SqlServerConnectorConfig no longer reads "database.dbname"; the list of
+        // captured databases is configured through "database.names" (which is also validated as
+        // mandatory). Flink CDC drives a single database per source, matching the 1.9.x
+        // single-partition behaviour.
+        props.setProperty("database.names", checkNotNull(databaseList.get(0)));
 
         if (tableList != null) {
             props.setProperty("table.include.list", String.join(",", tableList));
@@ -69,7 +76,8 @@ public class SqlServerSourceConfigFactory extends JdbcSourceConfigFactory {
                 props.setProperty("snapshot.mode", "initial");
                 break;
             case LATEST_OFFSET:
-                props.setProperty("snapshot.mode", "schema_only");
+                // Debezium 3.x renamed snapshot mode "schema_only" to "no_data".
+                props.setProperty("snapshot.mode", "no_data");
                 break;
             default:
                 throw new UnsupportedOperationException();

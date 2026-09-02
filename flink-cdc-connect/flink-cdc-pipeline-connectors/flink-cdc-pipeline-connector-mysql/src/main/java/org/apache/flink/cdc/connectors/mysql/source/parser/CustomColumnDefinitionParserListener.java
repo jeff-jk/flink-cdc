@@ -19,10 +19,10 @@ package org.apache.flink.cdc.connectors.mysql.source.parser;
 
 import io.debezium.antlr.AntlrDdlParser;
 import io.debezium.antlr.DataTypeResolver;
-import io.debezium.connector.mysql.antlr.MySqlAntlrDdlParser;
-import io.debezium.connector.mysql.antlr.listener.DefaultValueParserListener;
-import io.debezium.ddl.parser.mysql.generated.MySqlParser;
-import io.debezium.ddl.parser.mysql.generated.MySqlParserBaseListener;
+import io.debezium.connector.mysql.antlr.MySqlPtAntlrDdlParser;
+import io.debezium.connector.mysql.antlr.listener.legacy.DefaultValueParserListener;
+import io.debezium.ddl.parser.mysql.legacy.MySqlParser;
+import io.debezium.ddl.parser.mysql.legacy.MySqlParserBaseListener;
 import io.debezium.relational.Column;
 import io.debezium.relational.ColumnEditor;
 import io.debezium.relational.TableEditor;
@@ -45,7 +45,7 @@ public class CustomColumnDefinitionParserListener extends MySqlParserBaseListene
             LoggerFactory.getLogger(CustomColumnDefinitionParserListener.class);
 
     private static final Pattern DOT = Pattern.compile("\\.");
-    private final MySqlAntlrDdlParser parser;
+    private final MySqlPtAntlrDdlParser parser;
     private final DataTypeResolver dataTypeResolver;
     private ColumnEditor columnEditor;
     private boolean uniqueColumn;
@@ -58,7 +58,7 @@ public class CustomColumnDefinitionParserListener extends MySqlParserBaseListene
     public CustomColumnDefinitionParserListener(
             TableEditor tableEditor,
             ColumnEditor columnEditor,
-            MySqlAntlrDdlParser parser,
+            MySqlPtAntlrDdlParser parser,
             List<ParseTreeListener> listeners) {
         this.tableEditor = tableEditor;
         this.columnEditor = columnEditor;

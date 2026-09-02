@@ -24,19 +24,21 @@ import org.apache.flink.table.api.ValidationException;
 import org.apache.flink.table.types.logical.RowType;
 import org.apache.flink.util.FlinkRuntimeException;
 
+import io.debezium.config.CommonConnectorConfig;
 import io.debezium.connector.sqlserver.Lsn;
 import io.debezium.connector.sqlserver.SourceInfo;
 import io.debezium.connector.sqlserver.SqlServerConnection;
 import io.debezium.connector.sqlserver.SqlServerConnectorConfig;
 import io.debezium.connector.sqlserver.SqlServerDatabaseSchema;
-import io.debezium.connector.sqlserver.SqlServerTopicSelector;
+import io.debezium.connector.sqlserver.SqlServerTaskContext;
 import io.debezium.connector.sqlserver.SqlServerValueConverters;
 import io.debezium.jdbc.JdbcConnection;
 import io.debezium.relational.Column;
+import io.debezium.relational.CustomConverterRegistry;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
-import io.debezium.schema.TopicSelector;
-import io.debezium.util.SchemaNameAdjuster;
+import io.debezium.schema.SchemaNameAdjuster;
+import io.debezium.spi.topic.TopicNamingStrategy;
 import org.apache.kafka.connect.source.SourceRecord;
 
 import javax.annotation.Nullable;
@@ -228,10 +230,15 @@ public class SqlServerUtils {
     }
 
     public static SqlServerDatabaseSchema createSqlServerDatabaseSchema(
-            SqlServerConnectorConfig connectorConfig, SqlServerConnection connection) {
-        TopicSelector<TableId> topicSelector =
-                SqlServerTopicSelector.defaultSelector(connectorConfig);
-        SchemaNameAdjuster schemaNameAdjuster = SchemaNameAdjuster.create();
+            SqlServerConnectorConfig connectorConfig,
+            SqlServerConnection connection,
+            SqlServerTaskContext taskContext) {
+        // Debezium 3.x: TopicSelector was replaced by the TopicNamingStrategy SPI, and
+        // SqlServerDatabaseSchema additionally requires a CustomConverterRegistry and the
+        // CdcSourceTaskContext.
+        TopicNamingStrategy<TableId> topicNamingStrategy =
+                connectorConfig.getTopicNamingStrategy(CommonConnectorConfig.TOPIC_NAMING_STRATEGY);
+        SchemaNameAdjuster schemaNameAdjuster = connectorConfig.schemaNameAdjuster();
         SqlServerValueConverters valueConverters =
                 new SqlServerValueConverters(
                         connectorConfig.getDecimalMode(),
@@ -242,8 +249,10 @@ public class SqlServerUtils {
                 connectorConfig,
                 connection.getDefaultValueConverter(),
                 valueConverters,
-                topicSelector,
-                schemaNameAdjuster);
+                topicNamingStrategy,
+                schemaNameAdjuster,
+                connectorConfig.getServiceRegistry().tryGetService(CustomConverterRegistry.class),
+                taskContext);
     }
 
     // --------------------------private method-------------------------------

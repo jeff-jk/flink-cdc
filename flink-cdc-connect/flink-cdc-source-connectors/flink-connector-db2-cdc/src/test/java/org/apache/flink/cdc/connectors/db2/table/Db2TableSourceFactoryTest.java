@@ -126,12 +126,12 @@ class Db2TableSourceFactoryTest {
         Map<String, String> options = getAllOptions();
         options.put("port", "50000");
         options.put("server-time-zone", "Asia/Shanghai");
-        options.put("debezium.snapshot.mode", "schema_only");
+        options.put("debezium.snapshot.mode", "no_data");
         options.put("scan.incremental.snapshot.unbounded-chunk-first.enabled", "true");
 
         DynamicTableSource actualSource = createTableSource(options, SCHEMA);
         Properties dbzProperties = new Properties();
-        dbzProperties.put("snapshot.mode", "schema_only");
+        dbzProperties.put("snapshot.mode", "no_data");
         Db2TableSource expectedSource =
                 new Db2TableSource(
                         getPhysicalSchema(SCHEMA),
